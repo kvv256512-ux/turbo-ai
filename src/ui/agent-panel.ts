@@ -1,13 +1,15 @@
 import { packAttr, THEME, type ColorAttr } from "../theme/turbo-pascal.js";
 import { inner, type Rect } from "../utils/layout.js";
 import type { AgentEntry } from "../rpc/events.js";
-import type { Screen } from "./screen.js";
+import { charDisplayWidth, truncateToWidth, type Screen } from "./screen.js";
 
 interface RenderLine {
 	segments: Array<{ text: string; attr: number }>;
 }
 
 const MAX_LINES = 5000;
+/** Upper bound for stored tool result text (rendered as a 10-line excerpt). */
+const MAX_RESULT_CHARS = 20_000;
 
 // Classic Pascal & general programming keywords for retro syntax highlighting
 const PASCAL_KEYWORDS = new Set([
@@ -50,6 +52,46 @@ export class AgentPanel {
 	addEntry(entry: AgentEntry): void {
 		if (entry.kind === "tool" || entry.kind === "error") this.closeStream();
 		this.entries.push(entry);
+		this.trim();
+	}
+
+	/**
+	 * Attach tool result output to the matching tool entry (by toolCallId,
+	 * falling back to the most recent tool row). Creates a row when none exists.
+	 * tool_execution_update accumulates, so a fresh update replaces the previous one.
+	 */
+	updateToolEntry(toolCallId: string, text: string, isError: boolean): void {
+		const trimmed = text.trim();
+		if (!trimmed) return;
+		let target: AgentEntry | undefined;
+		for (let i = this.entries.length - 1; i >= 0; i--) {
+			const e = this.entries[i]!;
+			if (e.kind !== "tool") continue;
+			if (e.toolCallId === toolCallId) {
+				target = e;
+				break;
+			}
+			// Fallback (start row likely trimmed): only onto a row that has not
+			// received a result yet — never overwrite a settled row's output.
+			if (!target && !e.resultText) target = e;
+		}
+		if (target) {
+			// Skip echoing the args line back as a "result" (e.g. bash exited silently).
+			if (trimmed === target.text.trim()) return;
+			target.resultText = trimmed.slice(0, MAX_RESULT_CHARS);
+			target.isError = isError;
+			target.resultLines = trimmed.split("\n").length;
+		} else {
+			this.entries.push({
+				kind: "tool",
+				text: "",
+				tag: isError ? "[ERROR]" : "[OK]",
+				isError,
+				toolCallId,
+				resultText: trimmed.slice(0, MAX_RESULT_CHARS),
+				resultLines: trimmed.split("\n").length,
+			});
+		}
 		this.trim();
 	}
 
@@ -264,11 +306,12 @@ export class AgentPanel {
 			for (const seg of line.segments) {
 				if (x >= area.x + area.w) break;
 				for (let i = 0; i < seg.text.length; i++) {
-					if (x >= area.x + area.w) break;
 					const char = seg.text[i]!;
+					const cw = charDisplayWidth(char);
+					if (x + cw > area.x + area.w) break;
 					const isSel = sel ? isPosInSelection(lineIdx, col, sel) : false;
 					screen.setCell(x, area.y + row, char, isSel ? selAttr : seg.attr);
-					x++;
+					x += cw;
 					col++;
 				}
 			}
@@ -339,7 +382,7 @@ export class AgentPanel {
 						if (raw.startsWith("```")) {
 							inCodeBlock = !inCodeBlock;
 							out.push({
-								segments: [{ text: raw.slice(0, width), attr: packAttr(THEME.agentComment) }],
+								segments: [{ text: truncateToWidth(raw, width), attr: packAttr(THEME.agentComment) }],
 							});
 							continue;
 						}
@@ -384,6 +427,12 @@ export class AgentPanel {
 							{ text: body.slice(0, width - 8), attr: packAttr(bodyTheme) },
 						],
 					});
+					if (e.resultText) {
+						const resAttr = packAttr(e.isError ? THEME.errorText : THEME.dimText);
+						for (const raw of resultExcerptLines(e.resultText, Math.max(1, width - 2), 10, e.resultLines)) {
+							out.push({ segments: [{ text: truncateToWidth(`  ${raw}`, width), attr: resAttr }] });
+						}
+					}
 					break;
 				}
 
@@ -395,7 +444,7 @@ export class AgentPanel {
 
 		if (thinking) {
 			const thinkingStr = ` ╟ Thinking [ ${thinking.spinner} ] (${thinking.elapsedSec.toFixed(1)}s)`;
-			out.push({ segments: [{ text: thinkingStr.slice(0, width), attr: packAttr(THEME.thinkingText) }] });
+			out.push({ segments: [{ text: truncateToWidth(thinkingStr, width), attr: packAttr(THEME.thinkingText) }] });
 		}
 
 		return out;
@@ -404,12 +453,74 @@ export class AgentPanel {
 
 function wrapText(text: string, width: number): string[] {
 	if (width <= 0) return [text];
-	if (text.length <= width) return [text];
+	if (displayWidthOf(text) <= width) return [text];
 	const lines: string[] = [];
-	for (let i = 0; i < text.length; i += width) {
-		lines.push(text.slice(i, i + width));
+	let i = 0;
+	// Advance from `from` until the next char would exceed `width` columns.
+	const consume = (from: number): number => {
+		let w = 0;
+		let j = from;
+		while (j < text.length) {
+			const cw = charDisplayWidth(text[j]!);
+			if (w + cw > width) break;
+			w += cw;
+			j++;
+		}
+		return j;
+	};
+	while (true) {
+		const end = consume(i);
+		if (end - i <= 0) {
+			// Degenerate width: not even one column fits; keep the text lossless.
+			lines.push(text.slice(i, i + 1));
+			i += 1;
+			continue;
+		}
+		if (end >= text.length) {
+			lines.push(text.slice(i));
+			break;
+		}
+		let k = -1;
+		for (let j = end - 1; j >= i; j--) {
+			if (text[j] === " ") {
+				k = j;
+				break;
+			}
+		}
+		if (k >= 0) {
+			// Include the breaking space at the end of the chunk.
+			lines.push(text.slice(i, k + 1));
+			i = k + 1;
+		} else {
+			// No space in the window: hard-break the long word.
+			lines.push(text.slice(i, end));
+			i = end;
+		}
 	}
 	return lines;
+}
+
+function displayWidthOf(s: string): number {
+	let w = 0;
+	for (const ch of s) w += charDisplayWidth(ch);
+	return w;
+}
+
+/**
+ * Split tool result output into a bounded excerpt (first `maxLines` lines,
+ * each re-wrapped to `width`) plus a remaining-lines ellipsis — mirroring the
+ * pi TUI's collapsed tool-output preview.
+ */
+function resultExcerptLines(resultText: string, width: number, maxLines = 10, totalLines?: number): string[] {
+	if (width <= 0) return [resultText];
+	const out: string[] = [];
+	const raw = resultText.replace(/\r\n/g, "\n").split("\n");
+	for (const line of raw.slice(0, maxLines)) {
+		for (const wrapped of wrapText(line, width)) out.push(wrapped);
+	}
+	const remaining = (totalLines ?? raw.length) - Math.min(raw.length, maxLines);
+	if (remaining > 0) out.push(`… (${remaining} more lines)`);
+	return out;
 }
 
 function highlightCodeLine(line: string): RenderLine {
