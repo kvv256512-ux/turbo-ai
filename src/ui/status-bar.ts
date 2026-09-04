@@ -124,6 +124,7 @@ export function renderKeyBar(
 	hint: string | null = null,
 	message: string | null = null,
 	thinking?: { spinner: string; elapsedSec: number } | null,
+	extStatus: string | null = null,
 ): void {
 	const txtAttr = packAttr(THEME.menuBar);
 	const keyAttr = packAttr(THEME.menuBarMnemonic);
@@ -174,7 +175,16 @@ export function renderKeyBar(
 		}
 	}
 
-	// 4. If model is thinking / streaming, show animated indicator on the right side
+	// 4. Persistent extension status (Pi setStatus) fills the gap between the
+	//    keys and the right margin. It is clipped rather than allowed to hide
+	//    the keys or the thinking indicator: an extension may leave it set forever.
+	if (extStatus) {
+		const sx = x + 2;
+		const room = cols - rightMargin - sx;
+		if (room >= 8) screen.textClipped(sx, y, extStatus, room, hintAttr);
+	}
+
+	// 5. If model is thinking / streaming, show animated indicator on the right side
 	if (thinking) {
 		const thinkingStr = ` Thinking [ ${thinking.spinner} ] ${thinking.elapsedSec.toFixed(1)}s `;
 		const tx = Math.max(x + 1, cols - thinkingStr.length);

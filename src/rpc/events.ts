@@ -12,6 +12,104 @@ export interface AgentEntry {
 }
 
 /**
+ * A blocking extension UI request. Pi's RPC docs are explicit that the four
+ * dialog methods block the agent until a matching `extension_ui_response`
+ * arrives, so every one of these MUST be answered exactly once.
+ */
+export type UiDialogRequest = { id: string; title: string; timeout?: number } & (
+	| { method: "select"; options: string[] }
+	| { method: "confirm"; message: string }
+	| { method: "input"; placeholder: string }
+	| { method: "editor"; prefill: string }
+);
+
+/** A fire-and-forget extension UI update. No response is expected. */
+export type UiSideEffect =
+	| { method: "setStatus"; statusKey: string; statusText?: string }
+	| { method: "setWidget"; widgetKey: string; widgetLines?: string[]; widgetPlacement: "aboveEditor" | "belowEditor" }
+	| { method: "setTitle"; title: string }
+	| { method: "set_editor_text"; text: string };
+
+/** The methods that block the agent until answered. */
+export const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
+
+function str(v: unknown, fallback = ""): string {
+	return typeof v === "string" ? v : fallback;
+}
+
+// CSI, OSC (BEL- or ST-terminated) and two-byte escape sequences.
+const ANSI_RE = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+
+/**
+ * Reduce extension-supplied text to printable characters.
+ *
+ * The screen is a plain character grid whose flush writes cells verbatim, so
+ * an escape sequence or control character that got into a cell would reach
+ * the terminal and desynchronise the cursor tracking. Tabs become spaces;
+ * newlines survive only when asked for (multi-line editor content).
+ */
+export function plainText(s: string, keepNewlines = false): string {
+	const flat = s.replace(ANSI_RE, "").replace(/\t/g, "    ").replace(/\r/g, "");
+	return keepNewlines ? flat.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, "") : flat.replace(/[\x00-\x1f\x7f]/g, "");
+}
+
+/** Narrow an `extension_ui_request` event to a blocking dialog, or null. */
+export function toUiDialogRequest(event: { [key: string]: unknown }): UiDialogRequest | null {
+	const id = str(event.id);
+	if (!id) return null;
+	const timeout = typeof event.timeout === "number" && event.timeout > 0 ? event.timeout : undefined;
+
+	switch (event.method) {
+		case "select": {
+			const raw = Array.isArray(event.options) ? event.options : [];
+			const options = raw.map((o) => plainText(typeof o === "string" ? o : String(o)));
+			// A select with no options can never be answered by the user; treat it
+			// as malformed so the caller cancels it rather than showing an empty box.
+			if (options.length === 0) return null;
+			return { id, timeout, method: "select", title: plainText(str(event.title, "Select")), options };
+		}
+		case "confirm":
+			return { id, timeout, method: "confirm", title: plainText(str(event.title, "Confirm")), message: plainText(str(event.message), true) };
+		case "input":
+			return { id, timeout, method: "input", title: plainText(str(event.title, "Input")), placeholder: plainText(str(event.placeholder)) };
+		case "editor":
+			return { id, timeout, method: "editor", title: plainText(str(event.title, "Editor")), prefill: plainText(str(event.prefill), true) };
+		default:
+			return null;
+	}
+}
+
+/** Narrow an `extension_ui_request` event to a fire-and-forget update, or null. */
+export function toUiSideEffect(event: { [key: string]: unknown }): UiSideEffect | null {
+	switch (event.method) {
+		case "setStatus": {
+			const statusKey = str(event.statusKey);
+			if (!statusKey) return null;
+			// Per the RPC docs an absent statusText clears that key's entry.
+			return typeof event.statusText === "string"
+				? { method: "setStatus", statusKey, statusText: plainText(event.statusText) }
+				: { method: "setStatus", statusKey };
+		}
+		case "setWidget": {
+			const widgetKey = str(event.widgetKey);
+			if (!widgetKey) return null;
+			const placement = event.widgetPlacement === "belowEditor" ? "belowEditor" : "aboveEditor";
+			// Pi only forwards string arrays in RPC mode; component factories are
+			// dropped agent-side and never reach us. An absent array clears the key.
+			if (!Array.isArray(event.widgetLines)) return { method: "setWidget", widgetKey, widgetPlacement: placement };
+			const widgetLines = event.widgetLines.map((l) => plainText(typeof l === "string" ? l : String(l)));
+			return { method: "setWidget", widgetKey, widgetLines, widgetPlacement: placement };
+		}
+		case "setTitle":
+			return { method: "setTitle", title: plainText(str(event.title)) };
+		case "set_editor_text":
+			return { method: "set_editor_text", text: plainText(str(event.text), true) };
+		default:
+			return null;
+	}
+}
+
+/**
  * Map Pi tool names to compact DOS-style tags.
  * Unknown tools get a generic uppercase tag so nothing is silently dropped.
  */
@@ -93,6 +191,12 @@ export function eventToEntries(event: RpcEvent): {
 	agentStarted?: boolean;
 	agentEnded?: boolean;
 	error?: string;
+	/** A blocking extension dialog: Pi waits for an extension_ui_response. */
+	uiDialog?: UiDialogRequest;
+	/** A fire-and-forget extension UI update; no response is expected. */
+	uiSideEffect?: UiSideEffect;
+	/** A malformed dialog request that must still be answered, with a cancel. */
+	uiCancel?: string;
 } {
 	switch (event.type) {
 		case "agent_start":
@@ -194,7 +298,7 @@ export function eventToEntries(event: RpcEvent): {
 			}
 			return { entries: [] };
 
-		case "extension_ui_request":
+		case "extension_ui_request": {
 			if (event.method === "notify") {
 				const t = (event.notifyType as string) ?? "info";
 				return {
@@ -208,7 +312,28 @@ export function eventToEntries(event: RpcEvent): {
 					],
 				};
 			}
+			const dialog = toUiDialogRequest(event);
+			if (dialog) return { entries: [], uiDialog: dialog };
+			const sideEffect = toUiSideEffect(event);
+			if (sideEffect) return { entries: [], uiSideEffect: sideEffect };
+			// A dialog method we could not build a dialog for (missing id, empty
+			// option list) still has Pi blocked on a reply. Cancel it rather than
+			// leaving the agent wedged forever.
+			if (DIALOG_METHODS.has(String(event.method)) && typeof event.id === "string") {
+				return {
+					entries: [
+						{
+							kind: "error",
+							text: `Extension sent an unusable ${String(event.method)} dialog; cancelled.`,
+							tag: "[ERROR]",
+							isError: true,
+						},
+					],
+					uiCancel: event.id,
+				};
+			}
 			return { entries: [] };
+		}
 
 		case "compaction_end":
 			if (event.errorMessage) return { entries: [{ kind: "error", text: `Compaction failed: ${event.errorMessage}`, tag: "[ERROR]", isError: true }] };

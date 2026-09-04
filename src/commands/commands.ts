@@ -653,3 +653,22 @@ export function parseJsonlSession(filePath: string): ParsedSession {
 
 	return { entries, model: extractedModel, thinkingLevel: extractedThinkingLevel, title: extractedTitle };
 }
+
+/** True when input should reach Pi verbatim as a command rather than a prompt. */
+export function isPiCommand(text: string): boolean {
+	// A command is a slash followed by a bare name: "/model", "/kylocode fix".
+	// A prompt that merely starts with a path ("/src/app.ts explain this") is not.
+	return /^\s*\/[A-Za-z0-9_-]+(?:\s|$)/.test(text);
+}
+
+/**
+ * Build the message sent to Pi for a submitted line.
+ *
+ * Pi resolves a leading slash to a command (its own or an extension's) and runs
+ * it without an LLM turn, so the PLAN MODE preamble must never be prepended to
+ * one - that would turn the command into ordinary prose and send it to the model.
+ */
+export function buildPromptMessage(text: string, planMode: boolean): string {
+	if (!planMode || isPiCommand(text)) return text;
+	return `[PLAN MODE: Focus on analysis, architecture and step-by-step design without modifying code yet]\n${text}`;
+}
