@@ -15,6 +15,12 @@ interface TreeNode {
 	children: TreeNode[] | null; // null = not loaded yet
 }
 
+function setsEqual(a: Set<string>, b: Set<string>): boolean {
+	if (a.size !== b.size) return false;
+	for (const v of a) if (!b.has(v)) return false;
+	return true;
+}
+
 export class ProjectTree {
 	private root: TreeNode | null = null;
 	private flat: TreeNode[] = [];
@@ -35,9 +41,58 @@ export class ProjectTree {
 		this.reload();
 	}
 
+	/** Full rebuild: drops expansion state. Use refresh() to keep the view. */
 	reload(): void {
 		this.root = this.buildNode(this.baseDir, this.baseDir, true);
 		this.applyFilter();
+	}
+
+	/**
+	 * Rescan the filesystem while keeping expanded folders and the selection.
+	 *
+	 * The git poll runs on a timer, so a plain reload() here collapsed the whole
+	 * tree every few seconds. Rescanning still matters - it is how files the
+	 * agent just created show up - so the view is captured and restored rather
+	 * than the rescan being skipped.
+	 */
+	refresh(): void {
+		const expanded = this.expandedPaths();
+		const selectedPath = this.selected?.fullPath;
+		this.root = this.buildNode(this.baseDir, this.baseDir, true);
+		this.restoreExpanded(expanded);
+		this.applyFilter();
+		if (selectedPath !== undefined) {
+			// By path, not index: a new file can shift every row below it.
+			const i = this.flat.findIndex((n) => n.fullPath === selectedPath);
+			if (i >= 0) this.cursor = i;
+		}
+	}
+
+	/** Absolute paths of every expanded directory currently in the tree. */
+	private expandedPaths(): Set<string> {
+		const out = new Set<string>();
+		const walk = (node: TreeNode): void => {
+			if (node.isDir && node.expanded) out.add(node.fullPath);
+			for (const child of node.children ?? []) walk(child);
+		};
+		if (this.root) walk(this.root);
+		return out;
+	}
+
+	/** Re-open the directories in `expanded`, loading their children as needed. */
+	private restoreExpanded(expanded: Set<string>): void {
+		const walk = (node: TreeNode): void => {
+			if (!node.isDir) return;
+			// A directory deleted since the last scan simply is not here to restore.
+			if (!expanded.has(node.fullPath)) return;
+			node.expanded = true;
+			this.ensureChildren(node);
+			for (const child of node.children ?? []) walk(child);
+		};
+		if (!this.root) return;
+		this.root.expanded = true;
+		this.ensureChildren(this.root);
+		for (const child of this.root.children ?? []) walk(child);
 	}
 
 	setFilter(filter: string | null): void {
@@ -100,8 +155,15 @@ export class ProjectTree {
 	}
 
 	setGitStatus(dirtyRelPaths: string[]): void {
-		this.gitDirtyFiles = new Set(dirtyRelPaths.map((p) => p.replace(/\\/g, "/")));
-		this.reload();
+		const next = new Set(dirtyRelPaths.map((p) => p.replace(/\\/g, "/")));
+		// This runs on a timer. An unchanged set means nothing to restamp, and
+		// since a created or deleted file shows up as a status change, nothing
+		// new on disk either - so skip the rescan of every open folder.
+		if (setsEqual(next, this.gitDirtyFiles)) return;
+		this.gitDirtyFiles = next;
+		// refresh(), not reload(): reload() would collapse every expanded folder
+		// each time the poll fired.
+		this.refresh();
 	}
 
 	handleKey(kind: string): "expand" | "collapse" | "toggle" | "open-file" | "none" {

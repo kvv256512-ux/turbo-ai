@@ -303,6 +303,13 @@ export class Terminal {
 	private inputBuffer = "";
 	private escTimer: NodeJS.Timeout | null = null;
 
+	/** Set the terminal window/tab title (OSC 2), for the extension setTitle method. */
+	setTitle(title: string): void {
+		// Strip control characters so an extension cannot inject escape sequences.
+		const safe = title.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 200);
+		process.stdout.write(`\x1b]2;${safe}\x07`);
+	}
+
 	enter(): void {
 		if (!process.stdin.isTTY) {
 			throw new Error("turbo-ai requires an interactive terminal (TTY).");

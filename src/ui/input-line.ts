@@ -26,6 +26,18 @@ export class InputLine {
 		return this.value.split("\n");
 	}
 
+	/** Replace the buffer and put the cursor at the end, clearing any selection. */
+	setValue(text: string): void {
+		this.value = text;
+		this.cursorPos = text.length;
+		this.selectionStart = null;
+		this.selectionEnd = null;
+		// Leave history browsing, as submit() does: otherwise the next Up/Down
+		// would swap the injected text for a history entry or the old draft.
+		this.historyPos = null;
+		this.savedCurrent = "";
+	}
+
 	getRequiredHeight(maxTerminalRows: number): number {
 		const lineCount = Math.max(1, this.getLines().length);
 		const maxH = Math.max(3, Math.floor(maxTerminalRows / 2));

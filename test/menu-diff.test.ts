@@ -9,7 +9,7 @@ import { InputLine } from "../src/ui/input-line.js";
 import { PromptDialog } from "../src/ui/prompt-dialog.js";
 import { TextPopup } from "../src/ui/text-popup.js";
 import { copyToClipboard } from "../src/commands/commands.js";
-import { getKeyBarSlotAtX } from "../src/ui/status-bar.js";
+import { getKeyBarSlotAtX, renderKeyBar } from "../src/ui/status-bar.js";
 
 function sampleMenu() {
 	return {
@@ -304,4 +304,30 @@ test("PromptDialog masks secret values while retaining the submitted key", () =>
 	}
 	assert.equal(rendered, "*".repeat("secret-value".length));
 	assert.equal(dialog.submit(), "secret-value");
+});
+
+test("renderKeyBar keeps the F-keys and thinking badge visible beside extension status", () => {
+	const cols = 160;
+	const screen = new Screen(cols, 3);
+	renderKeyBar(screen, 1, cols, null, null, { spinner: "|", elapsedSec: 2 }, "Turn 3 running");
+	let row = "";
+	for (let x = 0; x < cols; x++) row += screen.getCell(x, 1)?.ch ?? "";
+	assert.match(row, /F1 Help/);
+	assert.match(row, /F10 Menu/);
+	assert.match(row, /Turn 3 running/);
+	assert.match(row, /Thinking/);
+});
+
+test("InputLine.setValue leaves history browsing so Up/Down cannot clobber injected text", () => {
+	const input = new InputLine();
+	input.setValue("first");
+	input.submit();
+	input.setValue("draft");
+	input.historyPrev();
+	assert.equal(input.value, "first");
+
+	input.setValue("git rebase main");
+	input.historyNext();
+	// Before the fix this restored the saved draft over the injected text.
+	assert.equal(input.value, "git rebase main");
 });

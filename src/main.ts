@@ -2,9 +2,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { packAttr, THEME } from "./theme/turbo-pascal.js";
-import { centerRect, inner, computeLayout, isInRect, type Layout } from "./utils/layout.js";
+import { centerRect, inner, computeLayout, isInRect, type Layout, type Rect, widgetBandHeight, widgetViewport } from "./utils/layout.js";
 import { PiClient } from "./rpc/pi-client.js";
-import { eventToEntries, type AgentEntry } from "./rpc/events.js";
+import { eventToEntries, type AgentEntry, type UiDialogRequest, type UiSideEffect } from "./rpc/events.js";
 import { parseThinkingLevel, type ModelInfo, type RpcEvent, type RpcResponse, type SessionStateData, type SessionStatsData, type ThinkingLevel } from "./rpc/types.js";
 import { Screen } from "./ui/screen.js";
 import { MenuBar, MAIN_MENUS, renderDropdown } from "./ui/menu-bar.js";
@@ -18,13 +18,19 @@ import { DiffViewer, parseUnifiedDiff } from "./ui/diff-viewer.js";
 import { renderHelp, AboutDialog, helpRect, ABOUT_TEXT } from "./ui/help.js";
 import { TextPopup } from "./ui/text-popup.js";
 import { PromptDialog } from "./ui/prompt-dialog.js";
+import { WidgetStore, type WidgetPlacement } from "./ui/widget-store.js";
+import { UiDispatcher } from "./rpc/ui-dispatcher.js";
+import { trace } from "./utils/trace.js";
+import { ConfirmDialog } from "./ui/confirm-dialog.js";
+import { ListDialog } from "./ui/list-dialog.js";
+import { EditorDialog } from "./ui/editor-dialog.js";
 import { mapKey, type AppAction } from "./utils/keys.js";
 import { CLI_USAGE, parseCliArgs } from "./utils/cli.js";
 import { Terminal, type KeyEvent, type MouseEvent } from "./utils/terminal.js";
 import { ProviderDialog, type ProviderEntry } from "./ui/provider-dialog.js";
 import { AddModelDialog, type AddModelResult } from "./ui/add-model-dialog.js";
 import { SessionSelector } from "./ui/session-selector.js";
-import { collectGitInfo, copyToClipboard, filterEnabledModels, gitDiff, gitGrep, gitLog, getSystemInfo, readPreview, readEnvKey, writeEnvKey, saveCustomModel, setCustomModelReasoning, getProjectSessions, parseJsonlSession, type GitInfo } from "./commands/commands.js";
+import { collectGitInfo, copyToClipboard, filterEnabledModels, gitDiff, gitGrep, gitLog, getSystemInfo, readPreview, readEnvKey, writeEnvKey, saveCustomModel, setCustomModelReasoning, getProjectSessions, parseJsonlSession, buildPromptMessage, type GitInfo } from "./commands/commands.js";
 
 type Overlay =
 	| { kind: "menu"; state: MenuState; x: number; y: number }
@@ -37,7 +43,28 @@ type Overlay =
 	| { kind: "prompt"; dialog: PromptDialog; onSubmit: (value: string) => void }
 	| { kind: "providerConfig"; dialog: ProviderDialog }
 	| { kind: "addModel"; dialog: AddModelDialog }
+	| { kind: "extInput"; id: string; dialog: PromptDialog }
+	| { kind: "extConfirm"; id: string; dialog: ConfirmDialog }
+	| { kind: "extSelect"; id: string; dialog: ListDialog }
+	| { kind: "extEditor"; id: string; dialog: EditorDialog }
 	| null;
+
+/** Overlay kinds that hold a blocking extension request awaiting a response. */
+const EXT_OVERLAY_KINDS = new Set(["extInput", "extConfirm", "extSelect", "extEditor"]);
+
+/** The id of the pending extension request an overlay owns, if it owns one. */
+function extOverlayId(ov: Overlay): string | null {
+	return ov && EXT_OVERLAY_KINDS.has(ov.kind) && "id" in ov ? ov.id : null;
+}
+
+/**
+ * Room a pinned extension widget would have on the terminal as it is right
+ * now, for a Pi client about to be spawned. Read from stdout directly because
+ * the default client factory runs before the App instance exists.
+ */
+function currentWidgetViewport(): { cols: number; rows: number } | undefined {
+	return widgetViewport(process.stdout.columns ?? 80, process.stdout.rows ?? 24) ?? undefined;
+}
 
 export type WindowFocus = "input" | "agent" | "tree";
 
@@ -56,9 +83,19 @@ export class App {
 	private panel = new AgentPanel();
 	private input = new InputLine();
 	private overlay: Overlay = null;
+	/** Owns the exactly-once response bookkeeping for blocking extension dialogs. */
+	private ui: UiDispatcher;
+	/** Extension status entries, keyed by the extension's status key. */
+	private extStatus = new Map<string, string>();
+	/** Pinned extension widgets (Pi setWidget), keyed as the extension keys them. */
+	private extWidgets = new WidgetStore();
 
-	constructor(public cwd: string, private readonly clientFactory: (cwd: string) => PiClient = (dir) => new PiClient({ cwd: dir })) {
+	constructor(public cwd: string, private readonly clientFactory: (cwd: string) => PiClient = (dir) => new PiClient({ cwd: dir, viewport: currentWidgetViewport() })) {
 		this.client = this.clientFactory(cwd);
+		this.ui = new UiDispatcher(
+			(id, payload) => this.client.send({ type: "extension_ui_response", id, ...payload }),
+			(req) => this.showUiDialog(req),
+		);
 		this.tree = new ProjectTree(cwd);
 	}
 
@@ -204,10 +241,45 @@ export class App {
 
 	// ------------------------------------------------------------- rendering
 
+	/** Flattened widget lines for one placement, in insertion order. */
+	private widgetLines(placement: WidgetPlacement): string[] {
+		return this.extWidgets.linesFor(placement);
+	}
+
+	/** Draw one pinned extension widget band as a framed Turbo Pascal window. */
+	private renderWidgetBand(rect: Rect, placement: WidgetPlacement): void {
+		if (rect.h < 3) return;
+		const lines = this.widgetLines(placement);
+		if (lines.length === 0) return;
+
+		const frameAttr = packAttr(THEME.inactiveFrame);
+		const textAttr = packAttr(THEME.treeFile);
+		this.screen.fill(rect.x, rect.y, rect.w, rect.h, textAttr);
+		this.screen.box(rect.x, rect.y, rect.w, rect.h, frameAttr, "EXTENSION", frameAttr);
+
+		const area = inner(rect);
+		// When it does not all fit, the last row says so rather than the panel
+		// being silently truncated; that row is kept clear for the notice.
+		const overflow = lines.length > area.h;
+		const shown = lines.slice(0, overflow ? area.h - 1 : area.h);
+		for (let i = 0; i < shown.length; i++) {
+			this.screen.textClipped(area.x, area.y + i, shown[i] ?? "", area.w, textAttr);
+		}
+		if (overflow && area.h > 0) {
+			const more = `... ${lines.length - shown.length} more line(s)`;
+			this.screen.textClipped(area.x, area.y + area.h - 1, more, area.w, textAttr);
+		}
+	}
+
+	/** Framed height needed for a widget band, capped so it cannot eat the screen. */
+	private widgetHeight(placement: WidgetPlacement, rows: number): number {
+		return widgetBandHeight(this.widgetLines(placement).length, rows);
+	}
+
 	private refreshSize(): void {
 		const { cols, rows } = this.term.size();
 		const inputH = this.input.getRequiredHeight(rows);
-		this.layout = computeLayout(cols, rows, inputH);
+		this.layout = computeLayout(cols, rows, inputH, this.widgetHeight("aboveEditor", rows), this.widgetHeight("belowEditor", rows));
 		this.screen.resize(cols, rows);
 		this.markDirty();
 	}
@@ -234,9 +306,13 @@ export class App {
 	}
 
 	private draw(): void {
+		// An extension dialog that arrived while a prompt, menu or selector held
+		// the overlay slot waits its turn; every overlay close marks dirty, so
+		// this is where it gets to show.
+		if (!this.overlay) this.ui.resume();
 		const { cols, rows } = this.term.size();
 		const inputH = this.input.getRequiredHeight(rows);
-		this.layout = computeLayout(cols, rows, inputH);
+		this.layout = computeLayout(cols, rows, inputH, this.widgetHeight("aboveEditor", rows), this.widgetHeight("belowEditor", rows));
 		const layout = this.layout;
 		if (!layout) {
 			const attr = packAttr(THEME.errorText);
@@ -279,6 +355,10 @@ export class App {
 			if (this.focus === "input" && !this.overlay) {
 				cursor = { x: inputPos.cursorX, y: inputPos.cursorY };
 			}
+			// Pinned extension widgets (Pi setWidget). Zoomed views deliberately
+			// skip them: a zoom is a request to see one window and nothing else.
+			this.renderWidgetBand(layout.widgetAbove, "aboveEditor");
+			this.renderWidgetBand(layout.widgetBelow, "belowEditor");
 		}
 
 		// Contextual hint for bottom key bar (F1 Help │ <description>)
@@ -290,7 +370,11 @@ export class App {
 		}
 
 		// Bottom Key & Hint Bar (Turbo Pascal 7.0 single bottom line)
-		renderKeyBar(this.screen, layout.keyBar.y, layout.cols, hint, this.statusMessage, thinking);
+		// Extension status entries persist until the extension clears them, so
+		// they get their own slot beside the keys rather than the flash slot,
+		// which hides the keys and the thinking indicator while it is occupied.
+		const extStatusText = [...this.extStatus.values()].filter((s) => s.length > 0).join("  ");
+		renderKeyBar(this.screen, layout.keyBar.y, layout.cols, hint, this.statusMessage, thinking, extStatusText || null);
 
 		// Overlays & Popups
 		if (this.overlay) {
@@ -331,6 +415,22 @@ export class App {
 					}
 					break;
 				}
+				case "extInput": {
+					const pos = this.overlay.dialog.render(this.screen);
+					cursor = { x: pos.cursorX, y: pos.cursorY };
+					break;
+				}
+				case "extConfirm":
+					this.overlay.dialog.render(this.screen);
+					break;
+				case "extSelect":
+					this.overlay.dialog.render(this.screen);
+					break;
+				case "extEditor": {
+					const pos = this.overlay.dialog.render(this.screen);
+					cursor = { x: pos.cursorX, y: pos.cursorY };
+					break;
+				}
 			}
 		}
 
@@ -359,7 +459,14 @@ export class App {
 	private onRpcEvent(evt: RpcEvent): void {
 		const res = eventToEntries(evt);
 		for (const entry of res.entries) this.panel.addEntry(entry);
+		if (res.uiCancel) this.respondUi(res.uiCancel, { cancelled: true });
+		if (res.uiSideEffect) this.applyUiSideEffect(res.uiSideEffect);
+		if (res.uiDialog) {
+			this.ui.enqueue(res.uiDialog);
+			return;
+		}
 		if (res.agentStarted) {
+			trace("ui", "AGENT_START -> spinner on");
 			this.isStreaming = true;
 			if (!this.requestStart) this.requestStart = Date.now();
 			this.startSpinner();
@@ -367,6 +474,7 @@ export class App {
 			return;
 		}
 		if (res.agentEnded) {
+			trace("ui", "AGENT_END -> spinner off");
 			this.isStreaming = false;
 			this.requestStart = null;
 			this.stopSpinner();
@@ -440,6 +548,9 @@ export class App {
 		this.isStreaming = false;
 		this.isBash = false;
 		this.stopSpinner();
+		// Pi is gone; nothing will ever read a response, so drop the dialogs,
+		// and with them the widgets and status the dead process had pinned.
+		this.clearExtensionState();
 		const entry: AgentEntry = { kind: "error", text: "PI DISCONNECTED - the agent process exited.", tag: "[ERROR]", isError: true };
 		this.panel.addEntry(entry);
 		this.flash("PI DISCONNECTED");
@@ -498,6 +609,9 @@ export class App {
 				} else if (this.overlay.kind === "session") {
 					if (delta < 0) this.overlay.selector.up();
 					else this.overlay.selector.down();
+				} else if (this.overlay.kind === "extSelect" || this.overlay.kind === "extEditor") {
+					if (delta < 0) this.overlay.dialog.up();
+					else this.overlay.dialog.down();
 				}
 				return;
 			}
@@ -674,6 +788,74 @@ export class App {
 					if (closeBox || okBtn || !isInRect(evt.x, evt.y, r)) {
 						this.closeOverlay();
 					}
+					return;
+				}
+
+				case "extInput": {
+					const r = ov.dialog.rect;
+					const closeBox = evt.y === r.y && evt.x >= r.x + 2 && evt.x <= r.x + 4;
+					const btnY = r.y + 4;
+					const okX = r.x + Math.floor((r.w - 24) / 2);
+					const cancelX = okX + 13;
+					if (closeBox || (evt.y === btnY && evt.x >= cancelX && evt.x <= cancelX + 10)) {
+						this.closeOverlay();
+						return;
+					}
+					if (evt.y === btnY && evt.x >= okX && evt.x <= okX + 10) {
+						this.respondUi(ov.id, { value: ov.dialog.value });
+						return;
+					}
+					if (evt.y === r.y + 2 && evt.x >= r.x + 3 && evt.x < r.x + r.w - 3) {
+						ov.dialog.cursorPos = Math.max(0, Math.min(ov.dialog.value.length, evt.x - (r.x + 3)));
+						return;
+					}
+					if (!isInRect(evt.x, evt.y, r)) this.closeOverlay();
+					return;
+				}
+
+				case "extConfirm": {
+					const r = ov.dialog.rect;
+					const closeBox = evt.y === r.y && evt.x >= r.x + 2 && evt.x <= r.x + 4;
+					if (closeBox) {
+						this.closeOverlay();
+						return;
+					}
+					const btn = ov.dialog.buttons();
+					if (evt.y === btn.y && evt.x >= btn.yesX && evt.x < btn.yesX + btn.yesW) {
+						this.respondUi(ov.id, { confirmed: true });
+						return;
+					}
+					if (evt.y === btn.y && evt.x >= btn.noX && evt.x < btn.noX + btn.noW) {
+						this.respondUi(ov.id, { confirmed: false });
+						return;
+					}
+					if (!isInRect(evt.x, evt.y, r)) this.closeOverlay();
+					return;
+				}
+
+				case "extSelect": {
+					const r = ov.dialog.rect;
+					const closeBox = evt.y === r.y && evt.x >= r.x + 2 && evt.x <= r.x + 4;
+					if (closeBox || !isInRect(evt.x, evt.y, r)) {
+						this.closeOverlay();
+						return;
+					}
+					if (ov.dialog.selectAtY(evt.y)) {
+						const value = ov.dialog.value();
+						if (value !== undefined) this.respondUi(ov.id, { value });
+						else this.closeOverlay();
+					}
+					return;
+				}
+
+				case "extEditor": {
+					const r = ov.dialog.rect;
+					const closeBox = evt.y === r.y && evt.x >= r.x + 2 && evt.x <= r.x + 4;
+					if (closeBox || !isInRect(evt.x, evt.y, r)) {
+						this.closeOverlay();
+						return;
+					}
+					ov.dialog.clickAt(evt.x, evt.y);
 					return;
 				}
 
@@ -1010,7 +1192,7 @@ export class App {
 						this.panel.clear();
 						this.flash("Agent view cleared");
 					} else {
-						this.tree.reload();
+						this.tree.refresh();
 						this.flash("Files reloaded");
 					}
 					return;
@@ -1081,7 +1263,7 @@ export class App {
 			const r = layout.projectPane;
 			// Top-left close box: reload tree
 			if (evt.y === r.y && evt.x >= r.x + 2 && evt.x <= r.x + 4) {
-				this.tree.reload();
+				this.tree.refresh();
 				this.flash("Files reloaded");
 				return;
 			}
@@ -1266,6 +1448,12 @@ export class App {
 		}
 
 		if (action.kind === "openMenu") {
+			if (extOverlayId(this.overlay)) {
+				// The dialog is modal: opening a menu over it would drop the overlay
+				// without answering Pi, which would then wait forever.
+				this.flash("Answer the extension dialog first (Esc cancels it)");
+				return;
+			}
 			const idx = MAIN_MENUS.findIndex((m) => m.title.toLowerCase() === action.menu.toLowerCase());
 			if (idx !== -1) {
 				this.openMenuAt(idx);
@@ -1745,6 +1933,146 @@ export class App {
 			return;
 		}
 
+		if (ov.kind === "extInput") {
+			switch (action.kind) {
+				case "esc":
+					this.closeOverlay();
+					return;
+				case "char":
+					ov.dialog.insert(action.ch);
+					return;
+				case "backspace":
+					ov.dialog.backspace();
+					return;
+				case "delete":
+					ov.dialog.delete();
+					return;
+				case "left":
+					ov.dialog.left();
+					return;
+				case "right":
+					ov.dialog.right();
+					return;
+				case "home":
+					ov.dialog.home();
+					return;
+				case "end":
+					ov.dialog.end();
+					return;
+				case "enter":
+					this.respondUi(ov.id, { value: ov.dialog.value });
+					return;
+			}
+			return;
+		}
+
+		if (ov.kind === "extConfirm") {
+			switch (action.kind) {
+				case "esc":
+					this.closeOverlay();
+					return;
+				case "left":
+				case "right":
+				case "tab":
+					ov.dialog.toggle();
+					return;
+				case "char": {
+					const c = action.ch.toLowerCase();
+					if (c === "y") this.respondUi(ov.id, { confirmed: true });
+					else if (c === "n") this.respondUi(ov.id, { confirmed: false });
+					return;
+				}
+				case "enter":
+					this.respondUi(ov.id, { confirmed: ov.dialog.confirmed });
+					return;
+			}
+			return;
+		}
+
+		if (ov.kind === "extSelect") {
+			switch (action.kind) {
+				case "esc":
+					this.closeOverlay();
+					return;
+				case "up":
+					ov.dialog.up();
+					return;
+				case "down":
+					ov.dialog.down();
+					return;
+				case "pageup":
+					ov.dialog.pageUp();
+					return;
+				case "pagedown":
+					ov.dialog.pageDown();
+					return;
+				case "home":
+					ov.dialog.home();
+					return;
+				case "end":
+					ov.dialog.end();
+					return;
+				case "enter": {
+					const value = ov.dialog.value();
+					if (value !== undefined) this.respondUi(ov.id, { value });
+					else this.closeOverlay();
+					return;
+				}
+			}
+			return;
+		}
+
+		if (ov.kind === "extEditor") {
+			switch (action.kind) {
+				case "esc":
+					this.closeOverlay();
+					return;
+				// F2 accepts, matching the Turbo Pascal save key. Enter cannot: this
+				// is a multi-line editor, so Enter has to insert a line break.
+				case "saveSession":
+					this.respondUi(ov.id, { value: ov.dialog.value() });
+					return;
+				case "enter":
+				case "newline":
+					ov.dialog.newline();
+					return;
+				case "char":
+					ov.dialog.insert(action.ch);
+					return;
+				case "backspace":
+					ov.dialog.backspace();
+					return;
+				case "delete":
+					ov.dialog.delete();
+					return;
+				case "left":
+					ov.dialog.left();
+					return;
+				case "right":
+					ov.dialog.right();
+					return;
+				case "up":
+					ov.dialog.up();
+					return;
+				case "down":
+					ov.dialog.down();
+					return;
+				case "pageup":
+					ov.dialog.pageUp();
+					return;
+				case "pagedown":
+					ov.dialog.pageDown();
+					return;
+				case "home":
+					ov.dialog.home();
+					return;
+				case "end":
+					ov.dialog.end();
+					return;
+			}
+			return;
+		}
+
 		if (ov.kind === "prompt") {
 			switch (action.kind) {
 				case "esc":
@@ -1787,8 +2115,92 @@ export class App {
 	}
 
 	private closeOverlay(): void {
+		// Dismissing an extension dialog by any route - Esc, close box, clicking
+		// outside - is a cancellation, and Pi is blocked until it hears that.
+		const pendingId = extOverlayId(this.overlay);
 		this.overlay = null;
 		this.menuBar.openIndex = null;
+		// Delegating keeps the response exactly-once and shows any queued dialog.
+		if (pendingId) this.ui.answer(pendingId, { cancelled: true });
+	}
+
+	// -------------------------------------------------- extension UI dialogs
+
+	/**
+	 * Answer the active extension dialog. The dispatcher clears the overlay and
+	 * may put the next queued dialog straight into it, so callers must not
+	 * closeOverlay() afterwards - that would cancel the dialog that just appeared.
+	 */
+	private respondUi(id: string, payload: { value?: string; confirmed?: boolean; cancelled?: boolean }): void {
+		this.ui.answer(id, payload);
+	}
+
+	/**
+	 * Build the overlay for a dialog request, or clear it when the dialog ends.
+	 * Returns false when another overlay holds the slot: a prompt with a pending
+	 * callback, a menu, the session selector. None of those may be discarded
+	 * under the user, so the request waits until draw() finds the slot free.
+	 */
+	private showUiDialog(req: UiDialogRequest | null): boolean {
+		if (!req) {
+			trace("ui", "CLEAR dialog");
+			if (extOverlayId(this.overlay)) this.overlay = null;
+			this.markDirty();
+			return true;
+		}
+		if (this.overlay && !extOverlayId(this.overlay)) {
+			trace("ui", `DEFER ${req.method} id=${req.id} behind overlay ${this.overlay.kind}`);
+			return false;
+		}
+		trace("ui", `SHOW ${req.method} id=${req.id} title=${JSON.stringify(req.title)}`);
+		const { cols, rows } = this.term.size();
+		switch (req.method) {
+			case "input":
+				if (req.placeholder) this.flash(req.placeholder);
+				this.overlay = { kind: "extInput", id: req.id, dialog: new PromptDialog(cols, rows, req.title) };
+				break;
+			case "confirm":
+				this.overlay = { kind: "extConfirm", id: req.id, dialog: new ConfirmDialog(cols, rows, req.title, req.message) };
+				break;
+			case "select":
+				this.overlay = { kind: "extSelect", id: req.id, dialog: new ListDialog(cols, rows, req.title, req.options) };
+				break;
+			case "editor":
+				this.overlay = { kind: "extEditor", id: req.id, dialog: new EditorDialog(cols, rows, req.title, req.prefill) };
+				break;
+		}
+		this.markDirty();
+		return true;
+	}
+
+	/** Cancel outstanding dialogs and forget pinned widgets and status entries. */
+	private clearExtensionState(): void {
+		this.ui.cancelAll();
+		this.extWidgets.clear();
+		this.extStatus.clear();
+		this.markDirty();
+	}
+
+	/** Apply a fire-and-forget extension UI update. */
+	private applyUiSideEffect(fx: UiSideEffect): void {
+		switch (fx.method) {
+			case "setStatus":
+				if (fx.statusText === undefined) this.extStatus.delete(fx.statusKey);
+				else this.extStatus.set(fx.statusKey, fx.statusText);
+				this.markDirty();
+				break;
+			case "setWidget":
+				this.extWidgets.set(fx.widgetKey, fx.widgetLines, fx.widgetPlacement);
+				this.markDirty();
+				break;
+			case "setTitle":
+				this.term.setTitle(fx.title);
+				break;
+			case "set_editor_text":
+				this.input.setValue(fx.text);
+				this.markDirty();
+				break;
+		}
 	}
 
 	private openPrompt(title: string, prefill: string, onSubmit: (value: string) => void, options?: { secret?: boolean }): void {
@@ -1914,7 +2326,7 @@ export class App {
 				this.renameSession();
 				break;
 			case "tree.refresh":
-				this.tree.reload();
+				this.tree.refresh();
 				void this.pollGit();
 				this.flash("Project tree refreshed");
 				break;
@@ -2239,15 +2651,15 @@ export class App {
 	}
 
 	private sendPrompt(text: string): void {
-		let fullPrompt = text;
-		if (this.planMode) {
-			fullPrompt = `[PLAN MODE: Focus on analysis, architecture and step-by-step design without modifying code yet]\n${text}`;
-		}
+		trace("ui", `SUBMIT ${JSON.stringify(text.slice(0, 80))} planMode=${this.planMode}`);
 		this.panel.addUserMessage(text);
-		this.isStreaming = true;
-		this.requestStart = Date.now();
-		this.startSpinner();
-		this.client.send({ type: "prompt", message: fullPrompt });
+		// The spinner is driven by agent_start/agent_end, never started optimistically:
+		// a slash command runs inside Pi and emits neither, so an optimistic start
+		// would leave the Thinking counter spinning forever.
+		if (!this.client.send({ type: "prompt", message: buildPromptMessage(text, this.planMode) })) {
+			this.panel.addEntry({ kind: "error", text: "PI DISCONNECTED - the prompt was not sent.", tag: "[ERROR]", isError: true });
+			this.flash("Pi is not running");
+		}
 		this.markDirty();
 	}
 
@@ -2633,6 +3045,9 @@ export class App {
 			const state = await this.getClientState(candidate);
 			if (!state.success || !state.data) throw new Error(state.error ?? "Unable to initialize Pi in the selected directory");
 
+			// Answer the old client's dialogs while it is still this.client, and
+			// drop what its extensions pinned: the new process starts from nothing.
+			this.clearExtensionState();
 			const previous = this.client;
 			this.unbindClient(previous);
 			this.client = candidate;
@@ -3000,6 +3415,7 @@ export class App {
 		process.removeListener("SIGINT", this.sigintHandler);
 		process.removeListener("SIGTERM", this.sigtermHandler);
 		this.unbindClient(this.client);
+		this.ui.cancelAll();
 		this.client.dispose();
 		this.screen.stop();
 		this.term.leave();

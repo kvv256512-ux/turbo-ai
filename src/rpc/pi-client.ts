@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { trace } from "../utils/trace.js";
 import { parseRpcLine, type RpcCommand, type RpcEvent, type RpcResponse } from "./types.js";
 
 function windowsCmdLine(command: string, args: string[]): string {
@@ -20,6 +21,16 @@ export interface PiClientOptions {
 	/** Override RPC launch arguments, primarily for compatible wrappers and tests. */
 	args?: string[];
 	cwd?: string;
+	/**
+	 * Room available to extension widgets, published to the agent process as
+	 * COLUMNS/LINES.
+	 *
+	 * pi's RPC protocol carries no terminal size, and pi's own stdout is a pipe
+	 * here, so an extension rendering a widget is otherwise sizing blind - it
+	 * has to guess a width, and a guess that overshoots gets its right-hand
+	 * columns clipped. These are read at spawn, so they do not follow a resize.
+	 */
+	viewport?: { cols: number; rows: number };
 }
 
 /**
@@ -69,8 +80,12 @@ export class PiClient extends EventEmitter {
 			let settled = false;
 			let proc: ChildProcess;
 			try {
+				const viewport = this.options.viewport;
 				proc = spawn(spawnCommand, spawnArgs, {
 					cwd: this.options.cwd ?? process.cwd(),
+					env: viewport
+						? { ...process.env, COLUMNS: String(viewport.cols), LINES: String(viewport.rows) }
+						: process.env,
 					stdio: ["pipe", "pipe", "pipe"],
 					shell: false,
 					windowsVerbatimArguments: needsWindowsShell,
@@ -141,8 +156,12 @@ export class PiClient extends EventEmitter {
 	}
 
 	private handleLine(line: string): void {
+		trace("in", line);
 		const msg = parseRpcLine(line);
-		if (!msg) return;
+		if (!msg) {
+			trace("note", `UNPARSEABLE LINE (${line.length} chars)`);
+			return;
+		}
 		if (msg.type === "response") {
 			if (msg.id) {
 				const cb = this.pending.get(msg.id);
@@ -158,9 +177,16 @@ export class PiClient extends EventEmitter {
 		this.emit("event", msg as RpcEvent);
 	}
 
-	send(cmd: RpcCommand): void {
-		if (!this.running) return;
+	/** Write a command to pi. Returns false if pi is not running to receive it. */
+	send(cmd: RpcCommand): boolean {
+		if (!this.running) {
+			// Silently dropping a command here is a classic cause of a hung UI.
+			trace("note", `DROPPED (pi not running): ${JSON.stringify(cmd)}`);
+			return false;
+		}
+		trace("out", JSON.stringify(cmd));
 		this.proc?.stdin?.write(`${JSON.stringify(cmd)}\n`);
+		return true;
 	}
 
 	/** Send a command and wait for its correlated response. */
