@@ -1,6 +1,6 @@
-# TURBO-AI 1.0.2 Beta
+# TURBO-AI v1.01 Beta
 
-[![Version](https://img.shields.io/badge/version-1.0.2%20Beta-blue.svg)](https://github.com/kvv256512-ux/turbo-ai)
+[![Version](https://img.shields.io/badge/version-1.01%20Beta-blue.svg)](https://github.com/earendil-works/pi-mono)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Node: >=20](https://img.shields.io/badge/node-%3E%3D20-green.svg)](https://nodejs.org/)
 
@@ -115,17 +115,21 @@ npm start
 npm start -- --dir C:/path/to/project
 ```
 
-Changing the directory from the File menu reconnects Pi in the selected project and starts a new backend session. If the new connection fails, the current project and session stay active.
-
 ### Running unit tests:
 ```bash
 npm test
 ```
 
-### Running all checks:
-```bash
-npm run check
-```
+Run the build and regression tests together with `npm run check`. If Pi is
+installed, `npm run test:pi` also checks startup, model reload, session resume,
+and directory switching in temporary directories without sending model requests.
+
+Sessions are persisted by Pi in its standard session directory. Changing API
+keys or reloading custom models reconnects Pi and restores the current session;
+wait for any active generation or command to finish first. A failed reconnect
+keeps the previous client and conversation active. Local `.env` values are
+loaded when Pi starts. `PI_CONFIG_DIR` (or Pi's `PI_CODING_AGENT_DIR`) overrides
+the shared configuration directory.
 
 ---
 
@@ -137,7 +141,7 @@ npm run check
 │  10-Menu Bar │ Project Tree │ Agent Panel (DOS)  │
 │  Double-buffered ANSI cell screen (DOS Palette)  │
 └─────────────────────────┬────────────────────────┘
-                          │ JSONL over stdio (pi --mode rpc --no-session)
+                          │ JSONL over stdio (pi --mode rpc)
                           ▼
 ┌──────────────────────────────────────────────────┐
 │                      PI                          │

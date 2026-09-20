@@ -1,24 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { parseRpcLine, type RpcCommand, type RpcEvent, type RpcResponse } from "./types.js";
-
-function windowsCmdLine(command: string, args: string[]): string {
-	const values = [command, ...args];
-	for (const value of values) {
-		if (/["\r\n&|<>^%!]/.test(value)) {
-			throw new Error(`Unsafe character in Windows command argument: ${value}`);
-		}
-	}
-	const quotedArgs = args.map((value) => `"${value}"`).join(" ");
-	const suffix = quotedArgs ? ` ${quotedArgs}` : "";
-	return /\s/.test(command) ? `""${command}"${suffix}"` : `${command}${suffix}`;
-}
 
 export interface PiClientOptions {
 	/** Command used to launch pi. Defaults to "pi" (resolved via PATH). */
 	command?: string;
-	/** Override RPC launch arguments, primarily for compatible wrappers and tests. */
 	args?: string[];
+	env?: NodeJS.ProcessEnv;
 	cwd?: string;
 }
 
@@ -36,8 +26,6 @@ export class PiClient extends EventEmitter {
 	private nextId = 1;
 	private pending = new Map<string, (r: RpcResponse) => void>();
 	private exited = false;
-	private disposing = false;
-	private disconnectedEmitted = false;
 	readonly options: PiClientOptions;
 
 	constructor(options: PiClientOptions = {}) {
@@ -50,30 +38,40 @@ export class PiClient extends EventEmitter {
 	}
 
 	start(): Promise<void> {
-		const command = this.options.command ?? process.env.PI_CMD ?? "pi";
-		const args = this.options.args ?? ["--mode", "rpc", "--no-session"];
-		const needsWindowsShell = process.platform === "win32"
-			&& (command.toLowerCase() === "pi" || /\.(cmd|bat)$/i.test(command));
-		let spawnCommand = command;
-		let spawnArgs = args;
-		if (needsWindowsShell) {
-			spawnCommand = process.env.ComSpec ?? "cmd.exe";
-			spawnArgs = ["/d", "/s", "/c", windowsCmdLine(command, args)];
-		}
+		if (this.proc) return Promise.reject(new Error("Pi is already started"));
 		this.exited = false;
-		this.disposing = false;
-		this.disconnectedEmitted = false;
 		this.buffer = "";
 		this.stderrText = "";
+		let command = this.options.command ?? process.env.PI_CMD ?? "pi";
+		let args = this.options.args ?? ["--mode", "rpc"];
+		// npm's Windows shim points to a JS entry point. Launch Node directly:
+		// no shell quoting, and executable paths containing spaces work normally.
+		if (process.platform === "win32") {
+			const dirs = path.isAbsolute(command) || /[\\/]/.test(command) ? [""] : (process.env.PATH ?? "").split(path.delimiter);
+			outer: for (const dir of dirs) {
+				for (const suffix of path.extname(command) ? [""] : [".exe", ".cmd", ""]) {
+					const file = path.resolve(dir, command + suffix);
+					if (!fs.existsSync(file)) continue;
+					command = file;
+					if (file.toLowerCase().endsWith(".cmd")) {
+						const script = /"%dp0%[\\/]([^"\r\n]+\.(?:m?js))"/i.exec(fs.readFileSync(file, "utf8"))?.[1];
+						if (!script) return Promise.reject(new Error(`Unsupported shim: ${file}. Use an executable for PI_CMD.`));
+						command = process.execPath;
+						args = [path.resolve(path.dirname(file), script), ...args];
+					}
+					break outer;
+				}
+			}
+		}
 		return new Promise((resolve, reject) => {
 			let settled = false;
 			let proc: ChildProcess;
 			try {
-				proc = spawn(spawnCommand, spawnArgs, {
+				proc = spawn(command, args, {
 					cwd: this.options.cwd ?? process.cwd(),
+					env: this.options.env ?? process.env,
 					stdio: ["pipe", "pipe", "pipe"],
 					shell: false,
-					windowsVerbatimArguments: needsWindowsShell,
 					windowsHide: true,
 				});
 			} catch (err) {
@@ -82,29 +80,45 @@ export class PiClient extends EventEmitter {
 			}
 			this.proc = proc;
 
+			let disconnected = false;
+			const disconnect = (code?: number | null) => {
+				if (disconnected || this.proc !== proc) return;
+				disconnected = true;
+				this.exited = true;
+				this.resolvePending("PI DISCONNECTED");
+				this.emit("disconnected", code);
+			};
 			proc.on("error", () => {
-				clearTimeout(startupTimer);
 				if (!settled) {
 					settled = true;
 					reject(new Error("ERROR: Pi coding agent not found."));
 				}
-				this.failPending("PI DISCONNECTED");
-				this.emitDisconnected();
+				clearTimeout(startupTimer);
+				disconnect();
 			});
+			proc.stdin?.on("error", () => disconnect());
 
-			// Give the process a moment; if it dies immediately report stderr.
+			// Readiness is an RPC handshake, not an arbitrary startup delay.
 			const startupTimer = setTimeout(() => {
 				if (!settled) {
 					settled = true;
-					resolve();
+					void this.dispose();
+					reject(new Error("Pi startup timed out"));
 				}
-			}, 700);
+			}, 30000);
+			proc.once("spawn", () => {
+				void this.request({ type: "get_state" }, 30000).then((resp) => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(startupTimer);
+					if (resp.success) resolve();
+					else { void this.dispose(); reject(new Error(resp.error ?? "Pi handshake failed")); }
+				});
+			});
 
 			proc.once("exit", (code) => {
-				this.exited = true;
 				clearTimeout(startupTimer);
-				this.failPending(this.disposing ? "PI DISPOSED" : "PI DISCONNECTED");
-				if (!this.disposing) this.emitDisconnected(code);
+				disconnect(code);
 				if (!settled) {
 					settled = true;
 					const stderr = this.stderrText.trim();
@@ -118,9 +132,11 @@ export class PiClient extends EventEmitter {
 				}
 			});
 
-			proc.stdout?.on("data", (chunk: Buffer) => this.onData(chunk.toString("utf8")));
-			proc.stderr?.on("data", (chunk: Buffer) => {
-				this.stderrText += chunk.toString("utf8");
+			proc.stdout?.setEncoding("utf8");
+			proc.stdout?.on("data", (chunk: string) => { if (this.proc === proc) this.onData(chunk); });
+			proc.stderr?.setEncoding("utf8");
+			proc.stderr?.on("data", (chunk: string) => {
+				this.stderrText += chunk;
 				if (this.stderrText.length > 16384) this.stderrText = this.stderrText.slice(-8192);
 			});
 		});
@@ -185,60 +201,24 @@ export class PiClient extends EventEmitter {
 		});
 	}
 
-	private failPending(error: string): void {
-		for (const [id, cb] of this.pending) {
-			cb({ type: "response", command: "exit", success: false, id, error });
-		}
+	private resolvePending(error: string): void {
+		for (const [id, cb] of this.pending) cb({ type: "response", command: "exit", success: false, id, error });
 		this.pending.clear();
 	}
 
-	private emitDisconnected(code?: number | null): void {
-		if (this.disconnectedEmitted) return;
-		this.disconnectedEmitted = true;
-		this.emit("disconnected", code);
-	}
-
-	dispose(): Promise<void> {
-		this.disposing = true;
-		this.failPending("PI DISPOSED");
-		let waitForExit = Promise.resolve();
-		if (this.proc && !this.exited) {
-			const p = this.proc;
-			waitForExit = new Promise<void>((resolve) => {
-				let settled = false;
-				const done = (): void => {
-					if (settled) return;
-					settled = true;
-					resolve();
-				};
-				p.once("close", done);
-				setTimeout(done, 3000).unref();
-			});
-			try {
-				this.proc.kill();
-			} catch {
-				/* already gone */
-			}
-			// Windows .cmd shims sometimes leave the child attached; force after grace period.
-			const forceTimer = setTimeout(() => {
-				try {
-					if (p.exitCode !== null || !p.pid) return;
-					if (process.platform === "win32") {
-						spawn("taskkill", ["/PID", String(p.pid), "/T", "/F"], {
-							windowsHide: true,
-							stdio: "ignore",
-						});
-					} else {
-						p.kill("SIGKILL");
-					}
-				} catch {
-					/* gone */
-				}
-			}, 2000);
-			forceTimer.unref();
-		}
-		this.exited = true;
+	async dispose(): Promise<void> {
+		const proc = this.proc;
 		this.proc = null;
-		return waitForExit;
+		this.resolvePending("PI DISPOSED");
+		if (!proc || proc.exitCode !== null || !proc.pid) return;
+		await new Promise<void>((resolve) => {
+			const timer = setTimeout(() => { proc.kill("SIGKILL"); resolve(); }, 2000);
+			proc.once("close", () => { clearTimeout(timer); resolve(); });
+			if (process.platform === "win32") {
+				const killer = spawn("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+				killer.on("error", () => proc.kill());
+				killer.on("exit", (code) => { if (code !== 0) proc.kill(); });
+			} else proc.kill();
+		});
 	}
 }

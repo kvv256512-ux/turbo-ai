@@ -1,6 +1,6 @@
 {
   "name": "turbo-ai",
-  "version": "1.0.2-beta",
+  "version": "1.0.3",
   "description": "Turbo Pascal 7 inspired TUI frontend for the Pi coding agent (RPC mode)",
   "type": "module",
   "main": "dist/main.js",
@@ -9,7 +9,8 @@
     "build": "tsc",
     "start": "node dist/main.js",
     "test": "tsx --test test/*.test.ts",
-    "check": "npm run build && npm test"
+    "check": "npm run build && npm test",
+    "test:pi": "tsx test/pi-smoke.ts"
   },
   "engines": {
     "node": ">=20"

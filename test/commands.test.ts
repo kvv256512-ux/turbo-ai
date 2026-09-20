@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { collectGitInfo, gitGrep } from "../src/commands/commands.js";
+import { collectGitInfo, gitDiff, gitGrep } from "../src/commands/commands.js";
 
 function git(cwd: string, args: string[]): void {
 	execFileSync("git", args, { cwd, stdio: "ignore" });
@@ -52,4 +52,15 @@ test("gitGrep treats shell metacharacters as literal query text", async () => {
 	} finally {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
+});
+
+test("status and diff support a repository before its first commit", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "turbo-ai-unborn-"));
+	try {
+		git(dir, ["init"]);
+		fs.writeFileSync(path.join(dir, "first.txt"), "first\n");
+		git(dir, ["add", "first.txt"]);
+		assert.equal((await collectGitInfo(dir)).added, 1);
+		assert.match(await gitDiff(dir), /\+first/);
+	} finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

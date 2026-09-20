@@ -1,3 +1,5 @@
+import { StringDecoder } from "node:string_decoder";
+
 export interface KeyEvent {
 	name: string; // readline key name: "f1", "up", "enter", "escape", undefined for printable
 	ctrl: boolean;
@@ -58,7 +60,7 @@ const URXVT_MOUSE_RE = /^\x1b\[(\d+);(\d+);(\d+)M/;
 
 const CSI_TILDE_RE = /^\x1b\[(\d+)~/;
 const CSI_PARAM_RE = /^\x1b\[(\d+)(?:;(\d+))?([~u])/;
-const CSI_LETTER_RE = /^\x1b\[([A-Za-z])/;
+const CSI_LETTER_RE = /^\x1b\[(?:1;(\d+))?([A-Za-z])/;
 const SS3_RE = /^\x1bO([A-Za-z])/;
 const ALT_KEY_RE = /^\x1b([a-zA-Z0-9])/;
 
@@ -163,12 +165,12 @@ export function processInputBuffer(
 			const shift = (mod - 1 & 1) !== 0 || mod === 2;
 			const alt = (mod - 1 & 2) !== 0 || mod === 3;
 			const ctrl = (mod - 1 & 4) !== 0 || mod === 5;
-			if (keyNum === 13 || keyNum === 10) {
+			if (csiParamMatch[3] === "u" && (keyNum === 13 || keyNum === 10)) {
 				onKey({ name: "enter", ctrl, alt, shift, sequence: csiParamMatch[0] });
 				i += csiParamMatch[0].length;
 				continue;
 			}
-			const name = TILDE_MAP[String(keyNum)] ?? "";
+			const name = csiParamMatch[3] === "~" ? TILDE_MAP[String(keyNum)] ?? "" : "";
 			if (name) {
 				onKey({ name, ctrl, alt, shift, sequence: csiParamMatch[0] });
 				i += csiParamMatch[0].length;
@@ -188,10 +190,11 @@ export function processInputBuffer(
 
 		// 6. CSI letter keys (Arrows, Home, End, Shift-Tab)
 		const csiLetterMatch = CSI_LETTER_RE.exec(rest);
-		if (csiLetterMatch && csiLetterMatch[1]) {
-			const letter = csiLetterMatch[1];
+		if (csiLetterMatch && csiLetterMatch[2] && csiLetterMatch[2] !== "M") {
+			const letter = csiLetterMatch[2];
+			const mod = Number(csiLetterMatch[1] ?? 1) - 1;
 			const name = CSI_MAP[letter] ?? "";
-			onKey({ name, ctrl: false, alt: false, shift: false, sequence: csiLetterMatch[0] });
+			if (name) onKey({ name, ctrl: !!(mod & 4), alt: !!(mod & 2), shift: !!(mod & 1) || letter === "Z", sequence: csiLetterMatch[0] });
 			i += csiLetterMatch[0].length;
 			continue;
 		}
@@ -222,9 +225,17 @@ export function processInputBuffer(
 			continue;
 		}
 
-		// Check if start of an incomplete escape sequence
+		// A complete but unsupported CSI must not block every subsequent key.
+		const unknownCsi = /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(rest);
+		if (unknownCsi && !rest.startsWith("\x1b[M")) {
+			i += unknownCsi[0].length;
+			continue;
+		}
+		// Buffer only a possible incomplete sequence. Discard malformed prefixes.
 		if (rest.startsWith("\x1b[") || rest.startsWith("\x1bO")) {
-			return rest;
+			if ((/^\x1b\[[0-?]*[ -/]*$/.test(rest) || rest === "\x1bO" || (rest.startsWith("\x1b[M") && rest.length < 6)) && rest.length < 128) return rest;
+			i += 2;
+			continue;
 		}
 
 		// Lone Escape (\x1b)
@@ -301,6 +312,7 @@ export class Terminal {
 	private dataListener?: (chunk: Buffer) => void;
 	private resizeListener?: () => void;
 	private inputBuffer = "";
+	private decoder = new StringDecoder("utf8");
 	private escTimer: NodeJS.Timeout | null = null;
 
 	enter(): void {
@@ -319,7 +331,7 @@ export class Terminal {
 				clearTimeout(this.escTimer);
 				this.escTimer = null;
 			}
-			this.inputBuffer += chunk.toString("utf8");
+			this.inputBuffer += this.decoder.write(chunk);
 			this.inputBuffer = processInputBuffer(
 				this.inputBuffer,
 				(key) => this.keyHandler?.(key),
@@ -341,6 +353,7 @@ export class Terminal {
 	}
 
 	leave(): void {
+		if (!this.raw) return;
 		const resetSeq = "\x1b[0m\x1b[?25h\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[2J\x1b[H";
 		try {
 			process.stdout.write(resetSeq);

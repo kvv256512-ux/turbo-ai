@@ -142,9 +142,11 @@ export const MAIN_MENUS: Menu[] = [
 export class MenuBar {
 	openIndex: number | null = null;
 	private recentSessions: string[] = [];
+	private recentTitles: ReadonlyMap<string, string> = new Map();
 
-	setRecentSessions(sessions: string[]): void {
+	setRecentSessions(sessions: string[], titles: ReadonlyMap<string, string> = new Map()): void {
 		this.recentSessions = sessions.slice(0, 9);
+		this.recentTitles = titles;
 	}
 
 	getMenu(index: number): Menu | null {
@@ -156,7 +158,7 @@ export class MenuBar {
 			this.recentSessions.slice(0, 9).forEach((session, i) => {
 				const num = i + 1;
 				items.push({
-					label: `${num}. ${session}`,
+					label: `${num}. ${this.recentTitles.get(session) ?? session}`,
 					mnemonic: String(num),
 					action: `file.recent:${i}`,
 					hint: `Open recent session: ${session}`,

@@ -34,3 +34,12 @@ test("PiClient emits disconnected once when the child exits", async () => {
 	assert.equal(disconnects, 1);
 	client.dispose();
 });
+
+test("PiClient preserves UTF-8 when a child splits a multibyte character", async () => {
+	const client = createClient();
+	try {
+		await client.start();
+		const response = await client.request<{ output: string }>({ type: "bash", command: "split-utf8" });
+		assert.equal(response.data?.output, "Привет 🌦");
+	} finally { await client.dispose(); }
+});

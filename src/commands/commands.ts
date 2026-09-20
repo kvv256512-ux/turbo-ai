@@ -2,13 +2,17 @@ import { execFile, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as readline from "node:readline";
-import { toolTag, toolSummary, type AgentEntry } from "../rpc/events.js";
+import type { AgentPanel } from "../ui/agent-panel.js";
+import { toolTag, toolSummary } from "../rpc/events.js";
+
+export function getPiConfigDir(): string {
+	return process.env.PI_CONFIG_DIR ?? process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent");
+}
 
 /** Read `enabledModels` from Pi's settings.json. Returns null when unavailable/empty. */
 export function readEnabledModels(): string[] | null {
 	try {
-		const settingsPath = path.join(process.env.PI_CONFIG_DIR ?? path.join(os.homedir(), ".pi", "agent"), "settings.json");
+		const settingsPath = path.join(getPiConfigDir(), "settings.json");
 		const settings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
 		if (!Array.isArray(settings.enabledModels) || settings.enabledModels.length === 0) return null;
 		return settings.enabledModels.filter((m: unknown): m is string => typeof m === "string");
@@ -43,65 +47,51 @@ function exec(cmd: string, args: string[], cwd: string): Promise<string> {
 	});
 }
 
-function parseNumstat(output: string): { added: number; removed: number } {
-	let added = 0;
-	let removed = 0;
-	for (const line of output.split("\n")) {
-		const [a, r] = line.split("\t");
-		if (a && /^\d+$/.test(a)) added += Number.parseInt(a, 10);
-		if (r && /^\d+$/.test(r)) removed += Number.parseInt(r, 10);
+async function combinedDiff(cwd: string, args: string[]): Promise<string> {
+	try {
+		await exec("git", ["rev-parse", "--verify", "HEAD"], cwd);
+	} catch {
+		// A new repository has no HEAD. Include both index and working changes.
+		const [staged, working] = await Promise.all([
+			exec("git", ["diff", "--cached", ...args], cwd),
+			exec("git", ["diff", ...args], cwd),
+		]);
+		return staged + working;
 	}
-	return { added, removed };
+	return exec("git", ["diff", "HEAD", ...args], cwd);
 }
 
 /** Collect real git information for the status bar / Git menu. Null-safe when not a repo. */
 export async function collectGitInfo(cwd: string): Promise<GitInfo> {
 	const empty: GitInfo = { branch: null, added: null, removed: null, dirtyFiles: [], isRepo: false };
 	try {
-		const status = await exec("git", ["status", "--porcelain=v1", "-z", "-b"], cwd);
-		const records = status.split("\0").filter(Boolean);
-		let branch: string | null = null;
+		const status = await exec("git", ["status", "--porcelain", "-z"], cwd);
+		const lines = status.split("\0").filter((l) => l.length > 0);
+		const branch = await gitBranch(cwd);
 		const dirtyFiles: string[] = [];
-		for (let index = 0; index < records.length; index++) {
-			const record = records[index]!;
-			if (record.startsWith("## ")) {
-				const value = record.slice(3);
-				if (value.startsWith("No commits yet on ")) branch = value.slice("No commits yet on ".length);
-				else if (value.startsWith("Initial commit on ")) branch = value.slice("Initial commit on ".length);
-				else if (value.startsWith("HEAD (no branch)")) branch = "(detached)";
-				else branch = value.split("...")[0] ?? null;
-			} else {
-				dirtyFiles.push(record.slice(3));
-				if (record[0] === "R" || record[0] === "C" || record[1] === "R" || record[1] === "C") index++;
-			}
+		for (let i = 0; i < lines.length; i++) {
+			const line = lines[i]!;
+			dirtyFiles.push(line.slice(3));
+			if (/[RC]/.test(line.slice(0, 2))) i++; // -z places rename destination first.
 		}
 		let added: number | null = null;
 		let removed: number | null = null;
 		try {
-			const numstat = await exec("git", ["diff", "HEAD", "--numstat"], cwd);
-			({ added, removed } = parseNumstat(numstat));
-			if (added === 0 && removed === 0) {
+			const numstat = await combinedDiff(cwd, ["--numstat"]);
+			added = 0;
+			removed = 0;
+			for (const l of numstat.split("\n")) {
+				const [a, r] = l.split("\t");
+				if (a && /^\d+$/.test(a)) added += parseInt(a, 10);
+				if (r && /^\d+$/.test(r)) removed += parseInt(r, 10);
+			}
+			if (dirtyFiles.length === 0 && added === 0 && removed === 0) {
 				added = null;
 				removed = null;
 			}
 		} catch {
-			try {
-				const [staged, unstaged] = await Promise.all([
-					exec("git", ["diff", "--cached", "--numstat"], cwd),
-					exec("git", ["diff", "--numstat"], cwd),
-				]);
-				const stagedStats = parseNumstat(staged);
-				const unstagedStats = parseNumstat(unstaged);
-				added = stagedStats.added + unstagedStats.added;
-				removed = stagedStats.removed + unstagedStats.removed;
-				if (added === 0 && removed === 0) {
-					added = null;
-					removed = null;
-				}
-			} catch {
-				added = null;
-				removed = null;
-			}
+			added = null;
+			removed = null;
 		}
 		return { branch, added, removed, dirtyFiles, isRepo: true };
 	} catch {
@@ -110,27 +100,28 @@ export async function collectGitInfo(cwd: string): Promise<GitInfo> {
 }
 
 export async function gitDiff(cwd: string): Promise<string> {
+	return await combinedDiff(cwd, ["-U2"]);
+}
+
+/** Search literal text without invoking a shell or accepting query options. */
+export async function gitGrep(cwd: string, query: string): Promise<string[]> {
 	try {
-		return await exec("git", ["diff", "HEAD", "-U2"], cwd);
-	} catch {
-		return await exec("git", ["diff", "-U2"], cwd);
+		const output = await exec("git", ["grep", "-n", "-F", "-e", query, "--"], cwd);
+		return output.trimEnd().split(/\r?\n/);
+	} catch (err) {
+		if ((err as { code?: string | number }).code === 1) return ["No matches found."];
+		throw err;
 	}
 }
 
-export async function gitGrep(cwd: string, query: string): Promise<string[]> {
-	return await new Promise((resolve, reject) => {
-		execFile("git", ["grep", "-n", "-F", "--", query], { cwd, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
-			const exitCode = typeof (err as NodeJS.ErrnoException & { code?: number } | null)?.code === "number"
-				? (err as unknown as { code: number }).code
-				: null;
-			if (!err || exitCode === 1) {
-				const lines = stdout.split(/\r?\n/).filter(Boolean);
-				resolve(lines.length > 0 ? lines : ["No matches found."]);
-				return;
-			}
-			reject(new Error(stderr.trim() || err.message));
-		});
-	});
+/** Environment for a newly launched Pi; explicit inherited values take priority. */
+export function piEnvironment(cwd: string): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = {};
+	for (const dir of [getPiConfigDir(), cwd]) {
+		const file = path.join(dir, ".env");
+		if (fs.existsSync(file)) Object.assign(env, parseEnvFile(fs.readFileSync(file, "utf8")));
+	}
+	return { ...env, ...process.env, PI_CODING_AGENT_DIR: getPiConfigDir() };
 }
 
 export async function gitBranch(cwd: string): Promise<string | null> {
@@ -190,7 +181,7 @@ export function getSystemInfo(cwd: string, cols: number, rows: number): string[]
 		"",
 		"Pi Backend:",
 		`  RPC Mode:    Subprocess JSONL (stdio)`,
-		`  Config Dir:  ${process.env.PI_CONFIG_DIR ?? path.join(os.homedir(), ".pi", "agent")}`,
+		`  Config Dir:  ${getPiConfigDir()}`,
 	];
 }
 
@@ -206,14 +197,20 @@ export function copyToClipboard(text: string): boolean {
 	try {
 		if (process.platform === "win32") {
 			const proc = spawn("clip.exe", [], { windowsHide: true, stdio: ["pipe", "ignore", "ignore"] });
+			proc.on("error", () => {});
+			proc.stdin.on("error", () => {});
 			proc.stdin.write(text);
 			proc.stdin.end();
 		} else if (process.platform === "darwin") {
 			const proc = spawn("pbcopy", [], { stdio: ["pipe", "ignore", "ignore"] });
+			proc.on("error", () => {});
+			proc.stdin.on("error", () => {});
 			proc.stdin.write(text);
 			proc.stdin.end();
 		} else {
 			const proc = spawn("xclip", ["-selection", "clipboard"], { stdio: ["pipe", "ignore", "ignore"] });
+			proc.on("error", () => {});
+			proc.stdin.on("error", () => {});
 			proc.stdin.write(text);
 			proc.stdin.end();
 		}
@@ -253,7 +250,7 @@ export function readEnvKey(cwd: string, envVar: string): string | null {
 			if (map[envVar]) return map[envVar]!;
 		} catch {}
 	}
-	const piEnv = path.join(process.env.PI_CONFIG_DIR ?? path.join(os.homedir(), ".pi", "agent"), ".env");
+	const piEnv = path.join(getPiConfigDir(), ".env");
 	if (fs.existsSync(piEnv)) {
 		try {
 			const map = parseEnvFile(fs.readFileSync(piEnv, "utf8"));
@@ -265,8 +262,7 @@ export function readEnvKey(cwd: string, envVar: string): string | null {
 
 /** Write/update an API key in local .env and process.env. */
 export function writeEnvKey(cwd: string, envVar: string, value: string): void {
-	if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(envVar)) throw new Error(`Invalid environment variable name: ${envVar}`);
-	if (/[\r\n]/.test(value)) throw new Error("API key must be a single line");
+	if (/\r|\n/.test(value)) throw new Error("API key must be a single line");
 	const localEnv = path.join(cwd, ".env");
 	let content = "";
 	if (fs.existsSync(localEnv)) {
@@ -296,23 +292,8 @@ export function writeEnvKey(cwd: string, envVar: string, value: string): void {
 		newLines.push(`${envVar}=${value}`);
 	}
 
-	atomicWriteFile(localEnv, newLines.join("\n").trim() + "\n", 0o600);
+	fs.writeFileSync(localEnv, newLines.join("\n").trim() + "\n", "utf8");
 	process.env[envVar] = value;
-}
-
-function atomicWriteFile(filePath: string, content: string, mode?: number): void {
-	const dir = path.dirname(filePath);
-	if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-	const tempPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.tmp`);
-	try {
-		fs.writeFileSync(tempPath, content, { encoding: "utf8", mode });
-		fs.renameSync(tempPath, filePath);
-	} catch (err) {
-		try {
-			fs.unlinkSync(tempPath);
-		} catch {}
-		throw err;
-	}
 }
 
 /** Format an API key status preview for dialog display. */
@@ -332,7 +313,7 @@ export interface CustomModelEntry {
 }
 
 export function getModelsJsonPath(): string {
-	const configDir = process.env.PI_CONFIG_DIR ?? path.join(os.homedir(), ".pi", "agent");
+	const configDir = getPiConfigDir();
 	return path.join(configDir, "models.json");
 }
 
@@ -377,9 +358,12 @@ export function saveCustomModel(
 	if (fs.existsSync(filePath)) {
 		try {
 			fullData = JSON.parse(fs.readFileSync(filePath, "utf8"));
-		} catch (err: unknown) {
-			throw new Error(`Cannot update malformed models.json: ${err instanceof Error ? err.message : String(err)}`);
+		} catch {
+			throw new Error("malformed models.json");
 		}
+	}
+	if (!fullData || typeof fullData !== "object" || (fullData.providers !== undefined && (typeof fullData.providers !== "object" || Array.isArray(fullData.providers)))) {
+		throw new Error("malformed models.json");
 	}
 	if (!fullData.providers) fullData.providers = {};
 	const p = providerId.toLowerCase().trim();
@@ -415,7 +399,7 @@ export function saveCustomModel(
 	existing.push(model);
 	fullData.providers[p]!.models = existing;
 
-	atomicWriteFile(filePath, JSON.stringify(fullData, null, 2) + "\n", 0o600);
+	fs.writeFileSync(filePath, JSON.stringify(fullData, null, 2) + "\n", "utf8");
 }
 
 export function setCustomModelReasoning(providerId: string, modelId: string, reasoning: boolean): void {
@@ -431,7 +415,7 @@ export function setCustomModelReasoning(providerId: string, modelId: string, rea
 			const m = fullData.providers[p].models.find((item: CustomModelEntry) => item.id.toLowerCase() === modelId.toLowerCase());
 			if (m) {
 				m.reasoning = reasoning;
-				atomicWriteFile(filePath, JSON.stringify(fullData, null, 2) + "\n", 0o600);
+				fs.writeFileSync(filePath, JSON.stringify(fullData, null, 2) + "\n", "utf8");
 				return;
 			}
 		}
@@ -449,143 +433,173 @@ export interface SessionSummary {
 	date: string;
 	path: string;
 	mtime: number;
-	kind: "pi" | "transcript";
+	kind?: "pi" | "transcript";
 }
 
-function normalizePathForComparison(value: string): string {
-	const resolved = path.resolve(value);
-	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+export interface ParsedSessionEntry {
+	kind: "user" | "agent" | "thinking" | "tool";
+	text: string;
+	tag?: string;
 }
 
-async function summarizePiSession(filePath: string, projectCwd: string): Promise<SessionSummary | null> {
-	let stat: fs.Stats;
-	try {
-		stat = await fs.promises.stat(filePath);
-	} catch {
-		return null;
-	}
-	let sessionCwd = "";
-	let firstPrompt = "(no prompt)";
-	let modelName: string | undefined;
-	let customName: string | undefined;
-	try {
-		const lines = readline.createInterface({ input: fs.createReadStream(filePath, { encoding: "utf8" }), crlfDelay: Infinity });
-		for await (const line of lines) {
-			if (!line.trim()) continue;
-			try {
-				const obj = JSON.parse(line) as Record<string, any>;
-				if (obj.type === "session") {
-					if (obj.cwd) sessionCwd = String(obj.cwd);
-					if (obj.sessionName) customName = String(obj.sessionName);
-				} else if (obj.type === "set_session_name" && obj.name) {
-					customName = String(obj.name);
-				} else if (obj.type === "model_change" && obj.modelId) {
-					modelName = obj.provider ? `${obj.provider}/${obj.modelId}` : String(obj.modelId);
-				} else if (obj.type === "message" && obj.message?.role === "user" && firstPrompt === "(no prompt)") {
-					const textPart = Array.isArray(obj.message.content)
-						? obj.message.content.find((c: any) => c.type === "text")?.text
-						: typeof obj.message.content === "string" ? obj.message.content : "";
-					if (textPart) {
-						let clean = String(textPart).replace(/\[PLAN MODE:[^\]]+\]\s*/i, "").trim();
-						if (clean.length > 50) clean = clean.slice(0, 49) + "…";
-						firstPrompt = clean || "(empty prompt)";
-					}
-				} else if (obj.type === "message" && obj.message?.role === "assistant" && !modelName && obj.model) {
-					modelName = obj.provider ? `${obj.provider}/${obj.model}` : String(obj.model);
-				}
-			} catch {}
+/** Parse a Pi JSONL session without changing UI state. */
+export function parseJsonlSession(filePath: string): { title?: string; model?: string; thinkingLevel?: string; entries: ParsedSessionEntry[] } {
+	const result: { title?: string; model?: string; thinkingLevel?: string; entries: ParsedSessionEntry[] } = { entries: [] };
+	if (!fs.existsSync(filePath)) return result;
+	let content: string;
+	try { content = fs.readFileSync(filePath, "utf8"); } catch { return result; }
+	for (const line of content.split(/\r?\n/)) {
+		if (!line.trim()) continue;
+		let obj: any;
+		try { obj = JSON.parse(line); } catch { continue; }
+		if (obj.type === "session" && obj.sessionName) result.title = String(obj.sessionName);
+		else if (obj.type === "set_session_name" && obj.name) result.title = String(obj.name);
+		else if (obj.type === "model_change" && obj.modelId) result.model = obj.provider ? `${obj.provider}/${obj.modelId}` : String(obj.modelId);
+		else if (obj.type === "thinking_level_change" && obj.thinkingLevel) result.thinkingLevel = String(obj.thinkingLevel);
+		else if (obj.type === "message" && obj.message) {
+			const role = obj.message.role;
+			const parts = typeof obj.message.content === "string" ? [{ type: "text", text: obj.message.content }] : Array.isArray(obj.message.content) ? obj.message.content : [];
+			for (const part of parts) {
+				if (!part?.text && !part?.thinking) continue;
+				if (role === "user" && part.text) result.entries.push({ kind: "user", text: String(part.text) });
+				else if (role === "assistant" && part.type === "thinking") result.entries.push({ kind: "thinking", text: String(part.thinking) });
+				else if (role === "assistant" && part.text) result.entries.push({ kind: "agent", text: String(part.text) });
+			}
 		}
-	} catch {
-		return null;
 	}
-	if (!sessionCwd || normalizePathForComparison(sessionCwd) !== normalizePathForComparison(projectCwd)) return null;
-	const file = path.basename(filePath);
-	return {
-		id: file,
-		title: customName || file.replace(/\.jsonl$/i, "").slice(0, 24),
-		firstPrompt,
-		model: modelName,
-		date: stat.mtime.toISOString().slice(0, 16).replace("T", " "),
-		path: filePath,
-		mtime: stat.mtimeMs,
-		kind: "pi",
-	};
+	return result;
 }
 
-async function mapConcurrent<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-	const results = new Array<R>(items.length);
-	let next = 0;
-	const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-		for (;;) {
-			const index = next++;
-			if (index >= items.length) return;
-			results[index] = await fn(items[index]!);
-		}
-	});
-	await Promise.all(workers);
-	return results;
-}
-
-export async function getProjectSessions(projectCwd: string): Promise<SessionSummary[]> {
+export function getProjectSessions(projectCwd: string): SessionSummary[] {
 	const results: SessionSummary[] = [];
-	const configDir = process.env.PI_CONFIG_DIR ?? path.join(os.homedir(), ".pi", "agent");
-	const sessionsBaseDir = path.join(configDir, "sessions");
-	const jsonlPaths: string[] = [];
-	try {
-		for (const dirent of await fs.promises.readdir(sessionsBaseDir, { withFileTypes: true })) {
-			if (!dirent.isDirectory()) continue;
-			const fullDir = path.join(sessionsBaseDir, dirent.name);
-			try {
-				for (const file of await fs.promises.readdir(fullDir)) {
-					if (file.endsWith(".jsonl")) jsonlPaths.push(path.join(fullDir, file));
+	const normalizedCwd = path.resolve(projectCwd).toLowerCase();
+
+	// 1. Scan Pi's global session repository: ~/.pi/agent/sessions/
+	const sessionsBaseDir = process.env.PI_CODING_AGENT_SESSION_DIR ?? path.join(getPiConfigDir(), "sessions");
+	if (fs.existsSync(sessionsBaseDir)) {
+		try {
+			const subdirs = fs.readdirSync(sessionsBaseDir);
+			for (const dirName of subdirs) {
+				const fullDir = path.join(sessionsBaseDir, dirName);
+				let stat: fs.Stats;
+				try {
+					stat = fs.statSync(fullDir);
+				} catch {
+					continue;
 				}
-			} catch {}
-		}
-	} catch {}
-	const summaries = await mapConcurrent(jsonlPaths, 8, (filePath) => summarizePiSession(filePath, projectCwd));
-	for (const summary of summaries) if (summary) results.push(summary);
+				if (!stat.isDirectory()) continue;
 
+				// Read jsonl session files in this directory
+				let files: string[] = [];
+				try {
+					files = fs.readdirSync(fullDir).filter((f) => f.endsWith(".jsonl"));
+				} catch {
+					continue;
+				}
+
+				for (const file of files) {
+					const filePath = path.join(fullDir, file);
+					try {
+						const fileStat = fs.statSync(filePath);
+						const content = fs.readFileSync(filePath, "utf8");
+						const lines = content.split("\n");
+						if (lines.length === 0) continue;
+
+						let sessionCwd = "";
+						let sessionDate = fileStat.mtime.toISOString().slice(0, 16).replace("T", " ");
+						let firstPrompt = "(no prompt)";
+						let modelName: string | undefined = undefined;
+						let customName: string | undefined = undefined;
+
+						for (const l of lines) {
+							if (!l.trim()) continue;
+							try {
+								const obj = JSON.parse(l);
+								if (obj.type === "session") {
+									if (obj.cwd) sessionCwd = String(obj.cwd);
+									if (obj.sessionName) customName = String(obj.sessionName);
+								} else if (obj.type === "set_session_name" && obj.name) {
+									customName = String(obj.name);
+								} else if (obj.type === "model_change" && obj.modelId) {
+									modelName = obj.provider ? `${obj.provider}/${obj.modelId}` : String(obj.modelId);
+								} else if (obj.type === "message" && obj.message?.role === "user" && firstPrompt === "(no prompt)") {
+									const textPart = Array.isArray(obj.message.content)
+										? obj.message.content.find((c: any) => c.type === "text")?.text
+										: typeof obj.message.content === "string" ? obj.message.content : "";
+									if (textPart) {
+										let clean = textPart.replace(/\[PLAN MODE:[^\]]+\]\s*/i, "").trim();
+										if (clean.length > 50) clean = clean.slice(0, 49) + "…";
+										firstPrompt = clean || "(empty prompt)";
+									}
+								} else if (obj.type === "message" && obj.message?.role === "assistant" && !modelName && obj.model) {
+									modelName = obj.provider ? `${obj.provider}/${obj.model}` : String(obj.model);
+								}
+							} catch {}
+						}
+
+						// Check if this session matches current project cwd
+						if (sessionCwd && path.resolve(sessionCwd).toLowerCase() === normalizedCwd) {
+							const title = customName || file.replace(/\.jsonl$/i, "").slice(0, 24);
+							results.push({
+								id: file,
+								title,
+								firstPrompt,
+								model: modelName,
+								date: sessionDate,
+								path: filePath,
+								mtime: fileStat.mtimeMs,
+								kind: "pi",
+							});
+						}
+					} catch {}
+				}
+			}
+		} catch {}
+	}
+
+	// 2. Scan saved markdown session files in current working directory
 	try {
-		for (const f of await fs.promises.readdir(projectCwd)) {
-			if (!f.endsWith(".md") || !(f.startsWith("NONAME") || f.includes("SESSION") || f.includes("TASK") || f.toLowerCase().includes("session"))) continue;
-			const fullPath = path.join(projectCwd, f);
-			try {
-				const stat = await fs.promises.stat(fullPath);
-				if (!stat.isFile()) continue;
-				results.push({
-					id: f,
-					title: f,
-					firstPrompt: "Saved Markdown Transcript",
-					date: stat.mtime.toISOString().slice(0, 16).replace("T", " "),
-					path: fullPath,
-					mtime: stat.mtimeMs,
-					kind: "transcript",
-				});
-			} catch {}
+		const cwdFiles = fs.readdirSync(projectCwd);
+		for (const f of cwdFiles) {
+			if (f.endsWith(".md") && (f.startsWith("NONAME") || f.includes("SESSION") || f.includes("TASK") || f.toLowerCase().includes("session"))) {
+				const fullP = path.join(projectCwd, f);
+				try {
+					const s = fs.statSync(fullP);
+					if (s.isFile()) {
+						results.push({
+							id: f,
+							title: f,
+							firstPrompt: "Saved Markdown Session",
+							date: s.mtime.toISOString().slice(0, 16).replace("T", " "),
+							path: fullP,
+							mtime: s.mtimeMs,
+							kind: "transcript",
+						});
+					}
+				} catch {}
+			}
 		}
 	} catch {}
 
-	return results.sort((a, b) => b.mtime - a.mtime);
+	// Sort by newest first
+	results.sort((a, b) => b.mtime - a.mtime);
+	return results;
 }
 
 /**
  * Parses a Pi JSONL session file and populates the AgentPanel with historical conversation entries.
  * Returns metadata such as last used model and thinking level.
  */
-export interface ParsedSession {
-	entries: AgentEntry[];
-	model?: string;
-	thinkingLevel?: string;
-	title?: string;
-}
-
-export function parseJsonlSession(filePath: string): ParsedSession {
-	if (!fs.existsSync(filePath)) throw new Error(`Session file not found: ${filePath}`);
+export function loadJsonlSessionToPanel(
+	filePath: string,
+	panel: AgentPanel,
+): { model?: string; thinkingLevel?: string; title?: string } {
+	panel.clear();
+	if (!fs.existsSync(filePath)) return {};
 
 	let extractedModel: string | undefined = undefined;
 	let extractedThinkingLevel: string | undefined = undefined;
 	let extractedTitle: string | undefined = undefined;
-	const entries: AgentEntry[] = [];
 
 	try {
 		const content = fs.readFileSync(filePath, "utf8");
@@ -623,33 +637,34 @@ export function parseJsonlSession(filePath: string): ParsedSession {
 							.join("\n");
 					}
 					if (userText) {
-						entries.push({ kind: "user", text: userText });
+						panel.addUserMessage(userText);
 					}
 				} else if (role === "assistant") {
 					if (typeof msgContent === "string") {
-						entries.push({ kind: "agent", text: msgContent });
+						panel.addEntry({ kind: "agent", text: msgContent });
 					} else if (Array.isArray(msgContent)) {
 						for (const part of msgContent) {
 							if (part.type === "thinking" && part.thinking) {
-								entries.push({ kind: "thinking", text: part.thinking });
+								panel.addEntry({ kind: "thinking", text: part.thinking });
 							} else if (part.type === "text" && part.text) {
-								entries.push({ kind: "agent", text: part.text });
+								panel.addEntry({ kind: "agent", text: part.text });
 							} else if (part.type === "tool_call" || part.type === "tool_use" || part.name) {
 								const tName = part.name ?? part.toolName ?? "tool";
 								const summary = toolSummary(tName, part.arguments ?? part.input ?? {});
-								entries.push({ kind: "tool", tag: summary.tag, text: summary.text });
+								panel.addEntry({ kind: "tool", tag: summary.tag, text: summary.text });
 							}
 						}
 					}
 				}
 			} else if (obj.type === "tool_execution_start") {
 				const summary = toolSummary(obj.toolName ?? "tool", obj.args);
-				entries.push({ kind: "tool", tag: summary.tag, text: summary.text });
+				panel.addEntry({ kind: "tool", tag: summary.tag, text: summary.text });
 			}
 		}
-	} catch (err: unknown) {
-		throw new Error(`Error loading session: ${err instanceof Error ? err.message : String(err)}`);
+	} catch (err: any) {
+		panel.addEntry({ kind: "error", text: `Error loading session: ${err.message}` });
 	}
 
-	return { entries, model: extractedModel, thinkingLevel: extractedThinkingLevel, title: extractedTitle };
+	panel.scrollToBottom();
+	return { model: extractedModel, thinkingLevel: extractedThinkingLevel, title: extractedTitle };
 }

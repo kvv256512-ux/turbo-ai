@@ -1,11 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { CLI_USAGE, parseCliArgs } from "./utils/cli.js";
+import { gitGrep, piEnvironment } from "./commands/commands.js";
 import { packAttr, THEME } from "./theme/turbo-pascal.js";
 import { centerRect, inner, computeLayout, isInRect, type Layout } from "./utils/layout.js";
 import { PiClient } from "./rpc/pi-client.js";
 import { eventToEntries, type AgentEntry } from "./rpc/events.js";
-import { parseThinkingLevel, type ModelInfo, type RpcEvent, type RpcResponse, type SessionStateData, type SessionStatsData, type ThinkingLevel } from "./rpc/types.js";
+import { parseRpcLine, type ModelInfo, type RpcCommand, type RpcEvent, type RpcResponse, type SessionStateData, type SessionStatsData } from "./rpc/types.js";
 import { Screen } from "./ui/screen.js";
 import { MenuBar, MAIN_MENUS, renderDropdown } from "./ui/menu-bar.js";
 import { MenuState, menuWidth, menuHeight } from "./ui/menu.js";
@@ -19,12 +21,11 @@ import { renderHelp, AboutDialog, helpRect, ABOUT_TEXT } from "./ui/help.js";
 import { TextPopup } from "./ui/text-popup.js";
 import { PromptDialog } from "./ui/prompt-dialog.js";
 import { mapKey, type AppAction } from "./utils/keys.js";
-import { CLI_USAGE, parseCliArgs } from "./utils/cli.js";
 import { Terminal, type KeyEvent, type MouseEvent } from "./utils/terminal.js";
 import { ProviderDialog, type ProviderEntry } from "./ui/provider-dialog.js";
 import { AddModelDialog, type AddModelResult } from "./ui/add-model-dialog.js";
 import { SessionSelector } from "./ui/session-selector.js";
-import { collectGitInfo, copyToClipboard, filterEnabledModels, gitDiff, gitGrep, gitLog, getSystemInfo, readPreview, readEnvKey, writeEnvKey, saveCustomModel, setCustomModelReasoning, getProjectSessions, parseJsonlSession, type GitInfo } from "./commands/commands.js";
+import { collectGitInfo, copyToClipboard, filterEnabledModels, gitDiff, gitLog, getSystemInfo, readPreview, readEnvKey, writeEnvKey, saveCustomModel, setCustomModelReasoning, getProjectSessions, loadJsonlSessionToPanel, type GitInfo, type SessionSummary } from "./commands/commands.js";
 
 type Overlay =
 	| { kind: "menu"; state: MenuState; x: number; y: number }
@@ -41,12 +42,6 @@ type Overlay =
 
 export type WindowFocus = "input" | "agent" | "tree";
 
-interface RecentSession {
-	label: string;
-	path: string;
-	kind: "pi" | "transcript";
-}
-
 export class App {
 	private screen = new Screen();
 	private term = new Terminal();
@@ -57,8 +52,10 @@ export class App {
 	private input = new InputLine();
 	private overlay: Overlay = null;
 
-	constructor(public cwd: string, private readonly clientFactory: (cwd: string) => PiClient = (dir) => new PiClient({ cwd: dir })) {
-		this.client = this.clientFactory(cwd);
+	constructor(public cwd: string, private clientFactory: (cwd: string) => PiClient = (dir) => new PiClient({ cwd: dir, env: piEnvironment(dir) })) {
+		this.cwd = path.resolve(cwd);
+		this.client = this.clientFactory(this.cwd);
+		this.bindClient(this.client);
 		this.tree = new ProjectTree(cwd);
 	}
 
@@ -79,8 +76,6 @@ export class App {
 	private sessionCounter = 0;
 	private zoomedWindow: "tree" | "agent" | null = null;
 	private spinnerTimer: NodeJS.Timeout | null = null;
-	private activityTimer: NodeJS.Timeout | null = null;
-	private gitPollTimer: NodeJS.Timeout | null = null;
 	private spinnerFrame = 0;
 	private static SPINNER_FRAMES = ["|", "/", "-", "\\"];
 
@@ -103,25 +98,108 @@ export class App {
 	private activeSelection: { kind: "agent" | "input" | "text" | "diff" } | null = null;
 	private planMode = false;
 	private thinkingLevel: string | null = null;
-	private recentSessions: RecentSession[] = [];
-	private readonly clientEventHandler = (evt: RpcEvent): void => this.onRpcEvent(evt);
-	private readonly clientResponseHandler = (resp: RpcResponse): void => this.onRpcResponse(resp);
-	private readonly clientDisconnectedHandler = (): void => this.onDisconnected();
-	private readonly processExitHandler = (): void => this.cleanup();
-	private readonly sigintHandler = (): void => {
-		this.cleanup();
-		process.exit(130);
-	};
-	private readonly sigtermHandler = (): void => {
-		this.cleanup();
-		process.exit(143);
-	};
+	private recentSessions: string[] = [];
+	private recentTitles = new Map<string, string>();
+	private sessionPath: string | null = null;
+	private switchingClient = false;
+	private pollTimers: NodeJS.Timeout[] = [];
 
-	private addRecentSession(session: RecentSession): void {
-		if (!session.label.trim() || !session.path.trim()) return;
-		const normalizedPath = path.resolve(session.path).toLowerCase();
-		this.recentSessions = [session, ...this.recentSessions.filter((s) => path.resolve(s.path).toLowerCase() !== normalizedPath)].slice(0, 9);
-		this.menuBar.setRecentSessions(this.recentSessions.map((s) => s.label));
+	private addRecentSession(name: string, filePath: string | null = this.sessionPath): void {
+		if (!filePath) return;
+		const target = path.resolve(this.cwd, filePath);
+		const samePath = (s: string) => process.platform === "win32" ? s.toLowerCase() === target.toLowerCase() : s === target;
+		this.recentSessions = [target, ...this.recentSessions.filter((s) => !samePath(s))].slice(0, 9);
+		this.recentTitles.set(target, name);
+		this.menuBar.setRecentSessions(this.recentSessions, this.recentTitles);
+	}
+
+	private bindClient(client: PiClient): void {
+		client.on("event", (evt: RpcEvent) => { if (this.client === client && !this.closed) this.onRpcEvent(evt); });
+		client.on("response", (resp: RpcResponse) => {
+			if (this.client !== client || this.closed || resp.success) return;
+			const errMsg = resp.error ?? "Command failed";
+			this.panel.addEntry({ kind: "error", text: `${resp.command}: ${errMsg}`, tag: "[ERROR]", isError: true });
+			this.flash(`Error: ${errMsg}`);
+			this.isStreaming = false;
+			this.requestStart = null;
+			this.stopSpinner();
+		});
+		client.on("disconnected", () => { if (this.client === client) this.onDisconnected(); });
+	}
+
+	private applySessionState(state: SessionStateData): void {
+		this.model = state.model ? `${state.model.provider}/${state.model.id}` : null;
+		this.thinkingLevel = state.thinkingLevel === "off" ? null : state.thinkingLevel ?? null;
+		this.sessionName = state.sessionName ?? null;
+		this.sessionPath = state.sessionFile ?? null;
+	}
+
+	/** Keep the previous client usable until its replacement is fully ready. */
+	private async replaceClient(target: string, preserveSession: boolean): Promise<boolean> {
+		if (this.switchingClient || this.isStreaming || this.isBash) {
+			this.flash("Wait for the current operation to finish before reconnecting");
+			return false;
+		}
+		this.switchingClient = true;
+		const previous = this.client;
+		let replacement: PiClient | null = null;
+		try {
+			let oldState: SessionStateData | undefined;
+			if (preserveSession && previous.running) {
+				const response = await previous.request<SessionStateData>({ type: "get_state" });
+				if (!response.success || !response.data) throw new Error(response.error ?? "Cannot read current session");
+				oldState = response.data;
+				if (oldState.isStreaming || oldState.isCompacting) throw new Error("Pi is busy; retry after it finishes");
+				if ((oldState.messageCount ?? 0) > 0 && (!oldState.sessionFile || !fs.existsSync(oldState.sessionFile))) {
+					throw new Error("Current session is not saved; reconnect cancelled to preserve it");
+				}
+			}
+			replacement = this.clientFactory(target);
+			await replacement.start();
+			if (oldState?.sessionFile && fs.existsSync(oldState.sessionFile)) {
+				const resumed = await replacement.request<{ cancelled?: boolean }>({ type: "switch_session", sessionPath: oldState.sessionFile });
+				if (!resumed.success || resumed.data?.cancelled) throw new Error(resumed.error ?? "Session resume cancelled");
+			}
+			if (oldState?.model) {
+				const restored = await replacement.request({ type: "set_model", provider: oldState.model.provider, modelId: oldState.model.id });
+				if (!restored.success) throw new Error(restored.error ?? "Cannot restore current model");
+			}
+			if (oldState?.thinkingLevel) {
+				const restored = await replacement.request({ type: "set_thinking_level", level: oldState.thinkingLevel } as RpcCommand);
+				if (!restored.success) throw new Error(restored.error ?? "Cannot restore thinking level");
+			}
+			const state = await replacement.request<SessionStateData>({ type: "get_state" });
+			if (!state.success || !state.data || this.closed) throw new Error(state.error ?? "Connection closed");
+			this.client = replacement;
+			this.bindClient(replacement);
+			this.cwd = target;
+			this.applySessionState(state.data);
+			this.modelsCache = null;
+			this.contextTokens = null;
+			if (!preserveSession) {
+				this.panel.clear();
+				this.input.clear();
+				this.tree.setBaseDir(target);
+			}
+			this.addRecentSession(this.getEffectiveSessionName());
+			await previous.dispose();
+			void this.pollGit();
+			void this.pollStats();
+			this.markDirty();
+			return true;
+		} catch (err) {
+			await replacement?.dispose();
+			this.flash(`Reconnect failed: ${err instanceof Error ? err.message : String(err)}`);
+			return false;
+		} finally { this.switchingClient = false; }
+	}
+
+	private async switchWorkingDirectory(value: string): Promise<void> {
+		const target = path.resolve(this.cwd, value.trim());
+		try {
+			if (!fs.statSync(target).isDirectory()) throw new Error("Not a directory");
+		} catch { this.flash(`Invalid directory: ${target}`); return; }
+		if (await this.replaceClient(target, false)) this.flash(`Working directory: ${target}`);
 	}
 
 	private startSpinner(): void {
@@ -140,12 +218,15 @@ export class App {
 	}
 
 	async run(): Promise<void> {
+		if (!process.stdin.isTTY) throw new Error("turbo-ai requires an interactive terminal (TTY).");
+		process.once("exit", () => { void this.cleanup(); });
+		process.once("SIGINT", () => this.exit());
 		this.panel.setStatus("Starting Pi agent in RPC mode...");
 		try {
 			await this.client.start();
 		} catch (err) {
-			console.error(err instanceof Error ? err.message : String(err));
-			process.exit(1);
+			await this.cleanup();
+			throw err;
 		}
 		this.term.enter();
 		this.term.onResize(() => this.onResize());
@@ -153,33 +234,31 @@ export class App {
 		this.refreshSize();
 		this.tree.reload();
 
-		this.bindClient(this.client);
-
-		const stateResp = await this.getClientState(this.client);
+		let stateResp = await this.client.request<SessionStateData>({ type: "get_state" });
+		for (let attempt = 0; attempt < 3 && !stateResp.success; attempt++) {
+			await new Promise((r) => setTimeout(r, 500));
+			stateResp = await this.client.request<SessionStateData>({ type: "get_state" });
+		}
 		if (!stateResp.success || !stateResp.data) {
 			this.fatal("ERROR: Unable to connect to Pi.");
 			return;
 		}
-		if (stateResp.data.model) this.model = `${stateResp.data.model.provider}/${stateResp.data.model.id}`;
-		if (stateResp.data.sessionName) this.sessionName = stateResp.data.sessionName;
-		if (stateResp.data.thinkingLevel) this.thinkingLevel = stateResp.data.thinkingLevel;
+		this.applySessionState(stateResp.data);
 		const initSession = this.getEffectiveSessionName();
 		this.panel.setStatus(`Connected (${initSession}). Session: ${stateResp.data.sessionId ?? "(new)"}`);
+		this.addRecentSession(initSession);
 
 		void this.pollStats();
 		void this.pollGit();
-		this.activityTimer = setInterval(() => {
+		this.pollTimers.push(setInterval(() => {
 			if (!this.closed && (this.isStreaming || this.isBash)) this.markDirty();
-		}, 100);
-		this.gitPollTimer = setInterval(() => {
+		}, 100));
+		this.pollTimers.push(setInterval(() => {
 			if (!this.closed) void this.pollGit();
-		}, 10000);
+		}, 10000));
 
 		this.term.onKey((key) => this.onKey(key));
 		this.term.onMouse((mouse) => this.onMouse(mouse));
-		process.on("exit", this.processExitHandler);
-		process.on("SIGINT", this.sigintHandler);
-		process.on("SIGTERM", this.sigtermHandler);
 
 		this.loop();
 	}
@@ -338,9 +417,7 @@ export class App {
 	}
 
 	private fatal(message: string): void {
-		this.cleanup();
-		console.error(message);
-		process.exit(1);
+		void this.cleanup().then(() => { console.error(message); process.exit(1); });
 	}
 
 	private flash(message: string): void {
@@ -403,38 +480,6 @@ export class App {
 		if (res.entries.length > 0) this.markDirty();
 	}
 
-	private onRpcResponse(resp: RpcResponse): void {
-		if (resp.success) return;
-		const errMsg = resp.error ?? "Command failed";
-		this.panel.addEntry({ kind: "error", text: `${resp.command || "RPC"}: ${errMsg}`, tag: "[ERROR]", isError: true });
-		this.flash(`Error: ${errMsg}`);
-		this.isStreaming = false;
-		this.requestStart = null;
-		this.stopSpinner();
-		this.markDirty();
-	}
-
-	private bindClient(client: PiClient): void {
-		client.on("event", this.clientEventHandler);
-		client.on("response", this.clientResponseHandler);
-		client.on("disconnected", this.clientDisconnectedHandler);
-	}
-
-	private async getClientState(client: PiClient): Promise<RpcResponse & { data?: SessionStateData }> {
-		let response = await client.request<SessionStateData>({ type: "get_state" });
-		for (let attempt = 0; attempt < 3 && !response.success; attempt++) {
-			await new Promise((resolve) => setTimeout(resolve, 500));
-			response = await client.request<SessionStateData>({ type: "get_state" });
-		}
-		return response;
-	}
-
-	private unbindClient(client: PiClient): void {
-		client.off("event", this.clientEventHandler);
-		client.off("response", this.clientResponseHandler);
-		client.off("disconnected", this.clientDisconnectedHandler);
-	}
-
 	private onDisconnected(): void {
 		if (this.closed) return;
 		this.isStreaming = false;
@@ -447,7 +492,9 @@ export class App {
 	}
 
 	private async pollStats(): Promise<void> {
-		const resp = await this.client.request<SessionStatsData>({ type: "get_session_stats" });
+		const client = this.client;
+		const resp = await client.request<SessionStatsData>({ type: "get_session_stats" });
+		if (this.client !== client || this.closed) return;
 		if (resp.success && resp.data?.contextUsage && typeof resp.data.contextUsage.tokens === "number") {
 			this.contextTokens = resp.data.contextUsage.tokens;
 			this.markDirty();
@@ -455,9 +502,9 @@ export class App {
 	}
 
 	private async pollGit(): Promise<void> {
-		const polledCwd = this.cwd;
-		const info = await collectGitInfo(polledCwd);
-		if (polledCwd !== this.cwd) return;
+		const cwd = this.cwd;
+		const info = await collectGitInfo(cwd);
+		if (this.cwd !== cwd || this.closed) return;
 		this.gitInfo = info;
 		if (info.isRepo) this.tree.setGitStatus(info.dirtyFiles);
 		this.markDirty();
@@ -478,6 +525,7 @@ export class App {
 	}
 
 	private handleMouse(evt: MouseEvent): void {
+		if (this.switchingClient) return;
 		const layout = this.layout;
 		if (!layout) return;
 
@@ -1240,6 +1288,7 @@ export class App {
 			this.exit();
 			return;
 		}
+		if (this.switchingClient) { this.flash("Reconnecting Pi; please wait"); return; }
 		if (action.kind === "cancel") {
 			const panelText = this.panel.getSelectedText();
 			const inputText = this.input.getSelectedText();
@@ -1791,9 +1840,9 @@ export class App {
 		this.menuBar.openIndex = null;
 	}
 
-	private openPrompt(title: string, prefill: string, onSubmit: (value: string) => void, options?: { secret?: boolean }): void {
+	private openPrompt(title: string, prefill: string, onSubmit: (value: string) => void): void {
 		const { cols, rows } = this.term.size();
-		this.overlay = { kind: "prompt", dialog: new PromptDialog(cols, rows, title, prefill, options?.secret ?? false), onSubmit };
+		this.overlay = { kind: "prompt", dialog: new PromptDialog(cols, rows, title, prefill), onSubmit };
 	}
 
 	private openMenuAt(index: number): void {
@@ -1810,10 +1859,10 @@ export class App {
 	}
 
 	private dispatchCommand(command: string): void {
+		if (this.switchingClient) { this.flash("Reconnecting Pi; please wait"); return; }
 		if (command.startsWith("file.recent:")) {
-			const index = Number.parseInt(command.slice("file.recent:".length), 10);
-			const session = this.recentSessions[index];
-			if (session) void this.loadRecentSession(session.path);
+			const name = command.slice("file.recent:".length);
+			this.loadRecentSession(name);
 			return;
 		}
 
@@ -1980,6 +2029,7 @@ export class App {
 	// -------------------------------------------------------------- commands
 
 	private async processInputSubmission(text: string): Promise<void> {
+		if (this.switchingClient) { this.flash("Reconnecting Pi; please wait"); return; }
 		const trimmed = text.trim();
 		if (trimmed.startsWith("/")) {
 			const handled = await this.handleSlashCommand(trimmed);
@@ -2054,7 +2104,7 @@ export class App {
 						modelId = arg.slice(slash + 1).trim();
 					}
 					saveCustomModel(provider, { id: modelId, name: modelId, reasoning: true });
-					void this.selectModel({ provider, id: modelId, name: modelId, api: provider, reasoning: true });
+					if (await this.reloadAvailableModels()) await this.selectModel({ provider, id: modelId, name: modelId, api: provider, reasoning: true });
 				}
 				return true;
 			}
@@ -2064,23 +2114,17 @@ export class App {
 				if (!arg) {
 					void this.cycleThinkingLevel();
 				} else {
-					const level = parseThinkingLevel(arg);
-					if (!level) {
-						this.flash("Invalid effort. Use: off, minimal, low, medium, high, xhigh");
-						this.panel.addEntry({ kind: "error", text: `Invalid thinking effort: ${arg}`, tag: "[ERROR]", isError: true });
-						return true;
-					}
+					const level = arg.toLowerCase() as any;
 					const setResp = await this.client.request({
 						type: "set_thinking_level",
 						level,
-					});
-					if (!setResp.success) {
-						const message = setResp.error ?? "Failed to set thinking effort";
-						this.flash(message);
-						this.panel.addEntry({ kind: "error", text: message, tag: "[ERROR]", isError: true });
-						return true;
+					} as unknown as RpcCommand);
+					if (this.model && this.model.includes("/")) {
+						const slash = this.model.indexOf("/");
+						const p = this.model.slice(0, slash);
+						const m = this.model.slice(slash + 1);
+						setCustomModelReasoning(p, m, level !== "off");
 					}
-					this.syncCustomModelReasoning(level !== "off");
 					this.thinkingLevel = level === "off" ? null : level;
 					this.flash(`Thinking effort: ${level}`);
 					this.panel.addEntry({ kind: "info", text: `Thinking effort set to: ${level}` });
@@ -2147,7 +2191,7 @@ export class App {
 					try {
 						fs.writeFileSync(target, content, "utf8");
 						const base = path.basename(target);
-						this.addRecentSession({ label: base, path: target, kind: "transcript" });
+					this.addRecentSession(base, target);
 						this.flash(`Session saved to ${base}`);
 						this.panel.addEntry({ kind: "info", text: `Session saved: ${target}` });
 					} catch (err: any) {
@@ -2168,7 +2212,7 @@ export class App {
 					if (!isNaN(num) && num >= 1 && num <= this.recentSessions.length) {
 						const targetSession = this.recentSessions[num - 1];
 						if (targetSession) {
-							void this.loadRecentSession(targetSession.path);
+							void this.loadRecentSession(targetSession);
 							return true;
 						}
 					}
@@ -2187,7 +2231,7 @@ export class App {
 					if (!isNaN(num) && num >= 1 && num <= this.recentSessions.length) {
 						const targetSession = this.recentSessions[num - 1];
 						if (targetSession) {
-							void this.loadRecentSession(targetSession.path);
+							void this.loadRecentSession(targetSession);
 							return true;
 						}
 					}
@@ -2239,6 +2283,7 @@ export class App {
 	}
 
 	private sendPrompt(text: string): void {
+		if (this.switchingClient || !this.client.running) { this.flash("Pi is not ready"); return; }
 		let fullPrompt = text;
 		if (this.planMode) {
 			fullPrompt = `[PLAN MODE: Focus on analysis, architecture and step-by-step design without modifying code yet]\n${text}`;
@@ -2268,7 +2313,7 @@ export class App {
 			try {
 				fs.writeFileSync(target, content, "utf8");
 				const base = path.basename(target);
-				this.addRecentSession({ label: base, path: target, kind: "transcript" });
+				this.addRecentSession(base, target);
 				this.flash(`Session saved to ${base}`);
 				this.panel.addEntry({ kind: "info", text: `Session saved: ${target}` });
 			} catch (err: any) {
@@ -2281,21 +2326,10 @@ export class App {
 	private openSessionSelector(): void {
 		const { cols, rows } = this.term.size();
 		const selector = new SessionSelector(cols, rows);
-		selector.setLoading();
+		const sessions = getProjectSessions(this.cwd);
+		selector.setSessions(sessions);
 		this.overlay = { kind: "session", selector };
 		this.markDirty();
-		void getProjectSessions(this.cwd).then(
-			(sessions) => {
-				if (this.overlay?.kind !== "session" || this.overlay.selector !== selector) return;
-				selector.setSessions(sessions);
-				this.markDirty();
-			},
-			(err: unknown) => {
-				if (this.overlay?.kind !== "session" || this.overlay.selector !== selector) return;
-				selector.setError(err instanceof Error ? err.message : String(err));
-				this.markDirty();
-			},
-		);
 	}
 
 	private openSavedSession(): void {
@@ -2303,49 +2337,46 @@ export class App {
 	}
 
 	private async loadRecentSession(name: string): Promise<void> {
+		if (this.switchingClient || this.isStreaming || this.isBash) { this.flash("Finish the current operation before opening a session"); return; }
 		const target = path.resolve(this.cwd, name);
 		if (target.endsWith(".jsonl") && fs.existsSync(target)) {
-			let parsed;
+			this.switchingClient = true;
 			try {
-				parsed = parseJsonlSession(target);
-			} catch (err: unknown) {
-				this.flash(err instanceof Error ? err.message : String(err));
-				return;
-			}
-			const resp = await this.client.request({ type: "switch_session", sessionPath: target });
-			if (resp.success) {
-				this.panel.clear();
-				for (const entry of parsed.entries) this.panel.addEntry(entry);
-				this.panel.scrollToBottom();
-				if (parsed.model) this.model = parsed.model;
-				if (parsed.thinkingLevel) this.thinkingLevel = parsed.thinkingLevel === "off" ? null : parsed.thinkingLevel;
-				const base = parsed.title || path.basename(target).toUpperCase();
-				this.sessionName = base;
-				this.addRecentSession({ label: base, path: target, kind: "pi" });
-				this.flash(`Session resumed: ${base}`);
-				void this.pollStats();
-			} else {
-				this.flash(resp.error ?? "Failed to switch session in Pi");
-			}
+				const resp = await this.client.request<{ cancelled?: boolean }>({ type: "switch_session", sessionPath: target });
+				if (resp.success && !resp.data?.cancelled) {
+					const meta = loadJsonlSessionToPanel(target, this.panel);
+					if (meta.model) this.model = meta.model;
+					if (meta.thinkingLevel) this.thinkingLevel = meta.thinkingLevel === "off" ? null : meta.thinkingLevel;
+					this.sessionPath = target;
+					const base = meta.title || path.basename(target).toUpperCase();
+					this.sessionName = base;
+					this.addRecentSession(base, target);
+					this.flash(`Session resumed: ${base}`);
+					void this.pollStats();
+				} else {
+					this.flash(resp.error ?? "Session switch cancelled");
+				}
+			} finally { this.switchingClient = false; }
 			this.markDirty();
 			return;
 		}
 
 		if (fs.existsSync(target) && fs.statSync(target).isFile()) {
 			try {
-				const preview = readPreview(target, 5000);
-				if (!preview) throw new Error("Transcript is too large or unreadable");
-				const base = path.basename(target);
-				const { cols, rows } = this.term.size();
-				const lines = preview.truncated ? [...preview.lines, "... (truncated)"] : preview.lines;
-				this.overlay = { kind: "text", popup: new TextPopup(cols, rows, `Transcript: ${base}`, lines) };
-				this.addRecentSession({ label: base, path: target, kind: "transcript" });
-				this.flash(`Transcript opened: ${base}`);
-			} catch (err: unknown) {
-				this.flash(`Load failed: ${err instanceof Error ? err.message : String(err)}`);
+				const content = fs.readFileSync(target, "utf8");
+				this.panel.clear();
+				const base = path.basename(target).toUpperCase();
+				this.sessionName = base;
+				this.addRecentSession(base, target);
+				this.panel.addEntry({ kind: "info", text: `Loaded session: ${base}` });
+				this.panel.addEntry({ kind: "agent", text: content });
+				this.panel.scrollToBottom();
+				this.flash(`Session loaded: ${base}`);
+			} catch (err: any) {
+				this.flash(`Load failed: ${err.message}`);
 			}
 		} else {
-			this.flash(`Session not found: ${name}`);
+			this.flash(`Session file not found: ${target}`);
 		}
 		this.markDirty();
 	}
@@ -2382,13 +2413,18 @@ export class App {
 	}
 
 	private async newSession(): Promise<void> {
-		const resp = await this.client.request({ type: "new_session" });
-		if (resp.success) {
+		if (this.switchingClient || this.isStreaming || this.isBash) { this.flash("Finish the current operation first"); return; }
+		const resp = await this.client.request<{ cancelled?: boolean }>({ type: "new_session" });
+		if (resp.success && !resp.data?.cancelled) {
 			this.sessionCounter++;
 			this.sessionName = null;
+			this.sessionPath = null;
+			const state = await this.client.request<SessionStateData>({ type: "get_state" });
+			if (state.success && state.data) this.applySessionState(state.data);
 			this.panel.clear();
 			const sessName = this.getEffectiveSessionName();
 			this.panel.setStatus(`New session started (${sessName}).`);
+			this.addRecentSession(sessName);
 			void this.pollStats();
 		} else {
 			this.flash(resp.error ?? "Failed to start new session");
@@ -2426,17 +2462,15 @@ export class App {
 	private openEditApiKey(provider: ProviderEntry | null): void {
 		if (!provider) return;
 		const curVal = readEnvKey(this.cwd, provider.envVar) ?? "";
-		this.openPrompt(`Set ${provider.name} API Key`, curVal, (newKey) => {
+		this.openPrompt(`Set ${provider.name} API Key`, curVal, async (newKey) => {
+			if (this.isStreaming || this.isBash || this.switchingClient) { this.flash("Finish the current operation before changing API keys"); return; }
 			try {
 				writeEnvKey(this.cwd, provider.envVar, newKey.trim());
-				this.modelsCache = null;
-				this.flash(`Saved ${provider.envVar}. Models updated.`);
 				this.panel.addEntry({ kind: "info", text: `Updated ${provider.envVar} in .env` });
-			} catch (err: unknown) {
-				this.flash(`Failed to save key: ${err instanceof Error ? err.message : String(err)}`);
-			}
+				if (await this.reloadAvailableModels()) this.flash(`Saved and applied ${provider.envVar}`);
+			} catch (err) { this.flash(`Failed to save key: ${err instanceof Error ? err.message : String(err)}`); }
 			this.openProviderDialog();
-		}, { secret: true });
+		});
 	}
 
 	private openAddModelDialog(initialProvider = "openrouter"): void {
@@ -2445,11 +2479,12 @@ export class App {
 		this.markDirty();
 	}
 
-	private saveAndApplyCustomModel(res: AddModelResult | null): void {
+	private async saveAndApplyCustomModel(res: AddModelResult | null): Promise<void> {
 		if (!res || !res.modelId.trim()) {
 			this.closeOverlay();
 			return;
 		}
+		if (this.isStreaming || this.isBash || this.switchingClient) { this.flash("Finish the current operation before changing models"); return; }
 		try {
 			saveCustomModel(res.provider, {
 				id: res.modelId.trim(),
@@ -2460,7 +2495,8 @@ export class App {
 			this.flash(`Custom model ${res.provider}/${res.modelId} saved.`);
 			this.panel.addEntry({ kind: "info", text: `Registered custom model: ${res.provider}/${res.modelId}` });
 			this.closeOverlay();
-			void this.selectModel({
+			if (!(await this.reloadAvailableModels())) return;
+			await this.selectModel({
 				provider: res.provider,
 				id: res.modelId.trim(),
 				name: res.name.trim(),
@@ -2473,9 +2509,9 @@ export class App {
 		this.markDirty();
 	}
 
-	private async reloadAvailableModels(): Promise<void> {
+	private async reloadAvailableModels(): Promise<boolean> {
 		this.flash("Reloading models from Pi...");
-		this.modelsCache = null;
+		if (!(await this.replaceClient(this.cwd, true))) return false;
 		const resp = await this.client.request<{ models: ModelInfo[] }>({ type: "get_available_models" });
 		if (resp.success && resp.data?.models) {
 			this.modelsCache = filterEnabledModels(resp.data.models);
@@ -2485,6 +2521,7 @@ export class App {
 			this.flash(resp.error ?? "Failed to reload models");
 		}
 		this.markDirty();
+		return resp.success && !!resp.data?.models;
 	}
 
 	private async selectModel(m: ModelInfo): Promise<void> {
@@ -2509,7 +2546,7 @@ export class App {
 			provider: m.provider,
 			modelId: m.id,
 			model: m.id,
-		});
+		} as unknown as RpcCommand);
 		this.flash(resp.success ? `Model: ${m.provider}/${m.id}` : `Set model failed: ${resp.error ?? "?"}`);
 		if (resp.success) {
 			this.model = `${m.provider}/${m.id}`;
@@ -2609,61 +2646,6 @@ export class App {
 		});
 	}
 
-	private async switchWorkingDirectory(newDir: string): Promise<void> {
-		if (this.isStreaming || this.isBash) {
-			this.flash("Finish or abort the active operation before changing directory");
-			return;
-		}
-		const target = path.resolve(this.cwd, newDir.trim());
-		try {
-			if (!fs.statSync(target).isDirectory()) throw new Error("not a directory");
-		} catch {
-			this.flash(`Invalid directory: ${target}`);
-			return;
-		}
-		if (path.resolve(this.cwd) === target) {
-			this.flash(`Already using: ${target}`);
-			return;
-		}
-
-		this.flash(`Connecting Pi in ${target}...`);
-		const candidate = this.clientFactory(target);
-		try {
-			await candidate.start();
-			const state = await this.getClientState(candidate);
-			if (!state.success || !state.data) throw new Error(state.error ?? "Unable to initialize Pi in the selected directory");
-
-			const previous = this.client;
-			this.unbindClient(previous);
-			this.client = candidate;
-			this.bindClient(candidate);
-			previous.dispose();
-
-			this.cwd = target;
-			this.tree.setBaseDir(target);
-			this.panel.clear();
-			this.model = state.data.model ? `${state.data.model.provider}/${state.data.model.id}` : null;
-			this.thinkingLevel = state.data.thinkingLevel === "off" ? null : state.data.thinkingLevel ?? null;
-			this.sessionName = state.data.sessionName ?? null;
-			this.contextTokens = null;
-			this.modelsCache = null;
-			this.recentSessions = [];
-			this.menuBar.setRecentSessions([]);
-			this.isStreaming = false;
-			this.isBash = false;
-			this.requestStart = null;
-			this.panel.setStatus(`Connected in ${target}. Session: ${state.data.sessionId ?? "(new)"}`);
-			await Promise.all([this.pollStats(), this.pollGit()]);
-			this.flash(`Working directory: ${target}`);
-		} catch (err: unknown) {
-			candidate.dispose();
-			const message = err instanceof Error ? err.message : String(err);
-			this.panel.addEntry({ kind: "error", text: `Change directory failed: ${message}`, tag: "[ERROR]", isError: true });
-			this.flash(`Change directory failed: ${message}`);
-		}
-		this.markDirty();
-	}
-
 	private async exportSession(): Promise<void> {
 		this.flash("Exporting session to HTML...");
 		const resp = await this.client.request<{ path?: string }>({ type: "export_html" });
@@ -2704,22 +2686,17 @@ export class App {
 	}
 
 	private grepSearch(): void {
-		this.openPrompt("Search Text in Files (Grep)", "", (query) => {
+		this.openPrompt("Search Text in Files (Grep)", "", async (query) => {
 			if (!query.trim()) return;
-			void this.showGrepResults(query.trim());
+			const cwd = this.cwd;
+			try {
+				const lines = await gitGrep(cwd, query.trim());
+				if (this.closed || cwd !== this.cwd) return;
+				const { cols, rows } = this.term.size();
+				this.overlay = { kind: "text", popup: new TextPopup(cols, rows, "Search results", lines) };
+				this.markDirty();
+			} catch (err) { this.flash(`Search failed: ${err instanceof Error ? err.message : String(err)}`); }
 		});
-	}
-
-	private async showGrepResults(query: string): Promise<void> {
-		this.flash(`Searching for: ${query}`);
-		try {
-			const lines = await gitGrep(this.cwd, query);
-			const { cols, rows } = this.term.size();
-			this.overlay = { kind: "text", popup: new TextPopup(cols, rows, `Search: ${query}`, lines) };
-		} catch (err: unknown) {
-			this.flash(`Search failed: ${err instanceof Error ? err.message : String(err)}`);
-		}
-		this.markDirty();
 	}
 
 	private abortRunningCommand(): void {
@@ -2754,55 +2731,36 @@ export class App {
 	private async cycleThinkingLevel(): Promise<void> {
 		// 1. Try standard cycle_thinking_level RPC
 		const resp = await this.client.request<{ level?: string }>({ type: "cycle_thinking_level" });
-		const cycledLevel = resp.data?.level ? parseThinkingLevel(resp.data.level) : null;
-		if (resp.success && cycledLevel) {
-			this.thinkingLevel = cycledLevel === "off" ? null : cycledLevel;
-			this.syncCustomModelReasoning(cycledLevel !== "off");
-			this.flash(`Thinking level: ${cycledLevel}`);
-			this.panel.addEntry({ kind: "info", text: `Thinking level set to: ${cycledLevel}` });
+		if (resp.success && resp.data?.level) {
+			this.thinkingLevel = resp.data.level;
+			this.flash(`Thinking level: ${resp.data.level}`);
+			this.panel.addEntry({ kind: "info", text: `Thinking level set to: ${resp.data.level}` });
 			this.markDirty();
 			return;
 		}
 
 		// 2. Fallback: cycle through levels [low, medium, high, off] and explicitly set via set_thinking_level
-		const levels: ThinkingLevel[] = ["low", "medium", "high", "off"];
-		const currentLevel = this.thinkingLevel ? parseThinkingLevel(this.thinkingLevel) : null;
-		const curIdx = currentLevel ? levels.indexOf(currentLevel) : -1;
+		const levels = ["low", "medium", "high", "off"];
+		const curIdx = this.thinkingLevel ? levels.indexOf(this.thinkingLevel.toLowerCase()) : -1;
 		const nextLevel = levels[(curIdx + 1) % levels.length]!;
+
+		if (this.model && this.model.includes("/")) {
+			const slash = this.model.indexOf("/");
+			const p = this.model.slice(0, slash);
+			const m = this.model.slice(slash + 1);
+			setCustomModelReasoning(p, m, true);
+		}
 
 		const setResp = await this.client.request<{ level?: string }>({
 			type: "set_thinking_level",
 			level: nextLevel,
-		});
-		if (!setResp.success) {
-			const message = setResp.error ?? "Failed to cycle thinking effort";
-			this.flash(message);
-			this.panel.addEntry({ kind: "error", text: message, tag: "[ERROR]", isError: true });
-			this.markDirty();
-			return;
-		}
+		} as unknown as RpcCommand);
 
 		this.thinkingLevel = nextLevel === "off" ? null : nextLevel;
-		this.syncCustomModelReasoning(nextLevel !== "off");
 		const displayMsg = `Thinking effort set to: ${nextLevel}`;
 		this.flash(displayMsg);
 		this.panel.addEntry({ kind: "info", text: displayMsg });
 		this.markDirty();
-	}
-
-	private syncCustomModelReasoning(enabled: boolean): void {
-		if (!this.model?.includes("/")) return;
-		const slash = this.model.indexOf("/");
-		try {
-			setCustomModelReasoning(this.model.slice(0, slash), this.model.slice(slash + 1), enabled);
-		} catch (err: unknown) {
-			this.panel.addEntry({
-				kind: "error",
-				text: `Could not update models.json reasoning flag: ${err instanceof Error ? err.message : String(err)}`,
-				tag: "[ERROR]",
-				isError: true,
-			});
-		}
 	}
 
 	private async compactSession(): Promise<void> {
@@ -2867,6 +2825,7 @@ export class App {
 			const resp = await this.client.request({ type: "set_session_name", name: name.trim() });
 			if (resp.success) {
 				this.sessionName = name.trim();
+				this.addRecentSession(this.getEffectiveSessionName());
 				this.flash(`Session renamed: "${name.trim()}"`);
 				this.panel.addEntry({ kind: "info", text: `Session name: ${name.trim()}` });
 			} else {
@@ -2926,24 +2885,25 @@ export class App {
 		const lines = [
 			"TURBO-AI User & Command Guide",
 			"═".repeat(45),
-			"Primary commands:",
-			"  F1          Open keyboard help",
-			"  F2          Save conversation transcript",
-			"  F3          Open or resume a saved session",
-			"  F4          Open AI model selector",
-			"  F5          Cycle thinking effort",
-			"  F6          Toggle PLAN / BUILD mode",
-			"  F7          Open unified Git diff",
-			"  F8          Run project test suite (npm test)",
-			"  F9          Build project artifacts (npm run build)",
-			"  F10         Activate top menu bar",
-			"",
-			"Navigation & editing:",
+			"Navigation & Panes:",
 			"  Tab         Switch between FILES, AGENT, and MESSAGE",
+			"  F3          Jump directly to FILES pane",
+			"  F4          Jump directly to AGENT pane",
+			"  F5          Zoom active window (or restore tiled layout)",
+			"  F10         Activate top Menu Bar",
+			"  Alt+X       Cleanly exit to DOS / shell",
+			"",
+			"AI Agent & Models:",
+			"  F2          Open AI Model Selector dialog",
 			"  Ctrl+C      Abort active AI generation or command",
 			"  Ctrl+L      Clear message history from AGENT screen",
+			"",
+			"Git & Development:",
+			"  F6          Open Git status viewer",
+			"  F7          Open interactive unified Diff viewer",
+			"  F8          Run project test suite (npm test)",
+			"  F9          Build project artifacts (npm run build)",
 			"  Ctrl+F      Filter and find files in tree",
-			"  Alt+X       Cleanly exit to DOS / shell",
 			"",
 			"Menu Shortcuts:",
 			"  Alt+F       File menu       Alt+G  Git menu",
@@ -2982,27 +2942,18 @@ export class App {
 	// ----------------------------------------------------------------- exit
 
 	private exit(): void {
-		this.cleanup();
-		process.exit(0);
+		void this.cleanup().then(() => process.exit(0));
 	}
 
-	private cleanup(): void {
+	private async cleanup(): Promise<void> {
 		if (this.closed) return;
 		this.closed = true;
 		this.stopSpinner();
-		if (this.activityTimer) clearInterval(this.activityTimer);
-		if (this.gitPollTimer) clearInterval(this.gitPollTimer);
+		for (const timer of this.pollTimers) clearInterval(timer);
 		if (this.statusMessageTimer) clearTimeout(this.statusMessageTimer);
-		this.activityTimer = null;
-		this.gitPollTimer = null;
-		this.statusMessageTimer = null;
-		process.removeListener("exit", this.processExitHandler);
-		process.removeListener("SIGINT", this.sigintHandler);
-		process.removeListener("SIGTERM", this.sigtermHandler);
-		this.unbindClient(this.client);
-		this.client.dispose();
 		this.screen.stop();
 		this.term.leave();
+		await this.client.dispose();
 	}
 }
 
@@ -3014,23 +2965,15 @@ function firstRealLine(output: string): string {
 
 // ----------------------------------------------------------------------------
 
-export function runCli(args = process.argv.slice(2), defaultCwd = process.cwd()): void {
-	const cli = parseCliArgs(args, defaultCwd);
-	if (cli.error) {
-		console.error(`${cli.error}\n${CLI_USAGE}`);
-		process.exitCode = 2;
-		return;
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+	const options = parseCliArgs(process.argv.slice(2), process.cwd());
+	if (options.error) { console.error(options.error); process.exitCode = 1; }
+	else if (options.help) console.log(CLI_USAGE);
+	else {
+		const app = new App(options.cwd);
+		app.run().catch((err) => {
+			console.error(err instanceof Error ? err.message : String(err));
+			process.exit(1);
+		});
 	}
-	if (cli.help) {
-		console.log(CLI_USAGE);
-		return;
-	}
-	const app = new App(cli.cwd);
-	app.run().catch((err) => {
-		console.error(err instanceof Error ? err.message : String(err));
-		process.exit(1);
-	});
 }
-
-const entryPath = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : null;
-if (entryPath === import.meta.url) runCli();
