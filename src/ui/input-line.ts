@@ -229,6 +229,7 @@ export class InputLine {
 		modelTitle?: string | null,
 		effort?: string | null,
 		planMode?: boolean,
+		zoomed = false,
 	): { cursorX: number; cursorY: number } {
 		const frameAttr = packAttr(focused ? THEME.activeFrame : THEME.inactiveFrame);
 		const titleAttr = packAttr(focused ? THEME.panelTitleActive : THEME.panelTitle);
@@ -248,6 +249,7 @@ export class InputLine {
 		screen.boxDouble(rect.x, rect.y, rect.w, rect.h, frameAttr, title, titleAttr, {
 			closeBox: true,
 			zoomBox: true,
+			zoomed,
 			winNum: 2,
 		});
 
@@ -265,7 +267,8 @@ export class InputLine {
 		const selAttr = packAttr(THEME.inputSelection);
 
 		// Fill inside of input window with desktop blue
-		screen.fill(innerX, innerY, innerW, innerH, bgAttr);
+		// Clear the padding too: floating windows must fully cover lower windows.
+		screen.fill(rect.x + 1, innerY, rect.w - 2, innerH, bgAttr);
 
 		// Auto-scroll vertically with cursor
 		const cursorCoord = this.getCursorCoord();

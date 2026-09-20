@@ -9,6 +9,7 @@ import { PiClient } from "./rpc/pi-client.js";
 import { eventToEntries, type AgentEntry } from "./rpc/events.js";
 import { parseRpcLine, type ModelInfo, type RpcCommand, type RpcEvent, type RpcResponse, type SessionStateData, type SessionStatsData } from "./rpc/types.js";
 import { Screen } from "./ui/screen.js";
+import { WindowManager, type WindowId } from "./ui/window-manager.js";
 import { MenuBar, MAIN_MENUS, renderDropdown } from "./ui/menu-bar.js";
 import { MenuState, menuWidth, menuHeight } from "./ui/menu.js";
 import { ProjectTree } from "./ui/project-tree.js";
@@ -74,7 +75,11 @@ export class App {
 	private closed = false;
 	private sessionName: string | null = null;
 	private sessionCounter = 0;
-	private zoomedWindow: "tree" | "agent" | null = null;
+	private wm = new WindowManager();
+	private windowDrag:
+		| { id: WindowId; kind: "move"; offsetX: number; offsetY: number }
+		| { id: WindowId; kind: "resize" }
+		| null = null;
 	private spinnerTimer: NodeJS.Timeout | null = null;
 	private spinnerFrame = 0;
 	private static SPINNER_FRAMES = ["|", "/", "-", "\\"];
@@ -339,24 +344,39 @@ export class App {
 
 		let cursor: { x: number; y: number } | undefined;
 
-		// Tiled or Zoomed Windows
-		if (this.zoomedWindow === "agent") {
-			this.panel.render(this.screen, layout.desktop, this.focus === "agent" && !this.overlay, true, thinking, sessionTitle);
-		} else if (this.zoomedWindow === "tree") {
-			this.tree.render(this.screen, layout.desktop, this.focus === "tree" && !this.overlay, true);
-		} else {
-			this.tree.render(this.screen, layout.projectPane, this.focus === "tree" && !this.overlay, false);
-			this.panel.render(this.screen, layout.agentPane, this.focus === "agent" && !this.overlay, false, thinking, sessionTitle);
-			const inputPos = this.input.render(
-				this.screen,
-				layout.inputLine,
-				this.focus === "input" && !this.overlay,
-				this.model,
-				this.thinkingLevel,
-				this.planMode,
-			);
-			if (this.focus === "input" && !this.overlay) {
-				cursor = { x: inputPos.cursorX, y: inputPos.cursorY };
+		// Overlapping desktop windows, bottom-to-top. updateLayout tiles on
+		// first call, clamps on terminal resize, and follows input height only
+		// in tiled mode; floating edits never reset free geometry.
+		this.wm.updateLayout(layout);
+		let inputCursor: { x: number; y: number } | undefined;
+		for (const win of this.wm.windows) {
+			const rect = this.wm.get(win.id).rect;
+			const focused = this.focus === win.id && !this.overlay;
+			const zoomed = this.wm.zoomedId === win.id;
+			if (win.id === "tree") {
+				this.tree.render(this.screen, rect, focused, zoomed);
+			} else if (win.id === "agent") {
+				this.panel.render(this.screen, rect, focused, zoomed, thinking, sessionTitle);
+			} else {
+				const inputPos = this.input.render(
+					this.screen,
+					rect,
+					focused,
+					this.model,
+					this.thinkingLevel,
+					this.planMode,
+					zoomed,
+				);
+				if (focused) {
+					inputCursor = { x: inputPos.cursorX, y: inputPos.cursorY };
+				}
+			}
+		}
+		if (inputCursor) {
+			// Never draw the active text cursor under another window.
+			const top = this.wm.hitTest(inputCursor.x, inputCursor.y);
+			if (top === "input") {
+				cursor = inputCursor;
 			}
 		}
 
@@ -529,7 +549,7 @@ export class App {
 		const layout = this.layout;
 		if (!layout) return;
 
-		// 1. Wheel Scrolling
+		// 1. Wheel Scrolling (topmost window only)
 		if (evt.button === "wheelUp" || evt.button === "wheelDown") {
 			const delta = evt.button === "wheelUp" ? -3 : 3;
 
@@ -550,26 +570,26 @@ export class App {
 				return;
 			}
 
-			// Scrolling main windows
-			if (isInRect(evt.x, evt.y, layout.projectPane)) {
+			// Scrolling desktop windows: route exclusively to topmost hit.
+			const hit = this.wm.hitTest(evt.x, evt.y);
+			if (!hit) return;
+			if (hit === "tree") {
 				if (delta < 0) this.tree.handleKey("up");
 				else this.tree.handleKey("down");
-			} else if (isInRect(evt.x, evt.y, layout.inputLine)) {
-				if (this.input.getLines().length > inner(layout.inputLine).h) {
-					if (delta < 0) this.input.scrollBy(-1);
-					else this.input.scrollBy(1);
-				} else {
-					if (delta < 0) this.panel.scrollUp(3);
-					else this.panel.scrollDown(3);
-				}
-			} else if (isInRect(evt.x, evt.y, layout.agentPane)) {
+			} else if (hit === "agent") {
 				if (delta < 0) this.panel.scrollUp(3);
 				else this.panel.scrollDown(3);
+			} else {
+				const r = this.wm.get(hit).rect;
+				if (this.input.getLines().length > inner(r).h) {
+					if (delta < 0) this.input.scrollBy(-1);
+					else this.input.scrollBy(1);
+				}
 			}
 			return;
 		}
 
-		// 2. Mouse Up (Release drag or finish text selection)
+		// 2. Mouse Up (Release drag/resize or finish text selection)
 		if (evt.action === "up") {
 			if (this.activeSelection) {
 				let text: string | null = null;
@@ -595,11 +615,22 @@ export class App {
 				this.markDirty();
 			}
 			this.activeDrag = null;
+			this.windowDrag = null;
 			return;
 		}
 
-		// 3. Mouse Drag (Thumb dragging on scrollbar or text selection drag)
+		// 3. Mouse Drag (Window move/resize, scrollbar thumb, or text selection)
 		if (evt.action === "drag") {
+			if (this.windowDrag) {
+				if (this.windowDrag.kind === "move") {
+					this.wm.move(this.windowDrag.id, evt.x - this.windowDrag.offsetX, evt.y - this.windowDrag.offsetY);
+				} else {
+					const r = this.wm.get(this.windowDrag.id).rect;
+					this.wm.resize(this.windowDrag.id, evt.x - r.x + 1, evt.y - r.y + 1);
+				}
+				this.markDirty();
+				return;
+			}
 			if (this.activeDrag) {
 				const ratio = Math.max(0, Math.min(1, (evt.y - this.activeDrag.trackY) / Math.max(1, this.activeDrag.trackH - 1)));
 				switch (this.activeDrag.kind) {
@@ -632,8 +663,7 @@ export class App {
 			if (this.activeSelection) {
 				switch (this.activeSelection.kind) {
 					case "agent": {
-						const targetRect = this.zoomedWindow === "agent" ? layout.desktop : layout.agentPane;
-						const a = inner(targetRect);
+						const a = inner(this.wm.get("agent").rect);
 						this.panel.updateSelection(evt.y - a.y, evt.x - a.x);
 						break;
 					}
@@ -1048,98 +1078,37 @@ export class App {
 			return;
 		}
 
-		// 7. Zoomed Window (Full desktop mode)
-		if (this.zoomedWindow) {
-			const r = layout.desktop;
-			if (isInRect(evt.x, evt.y, r)) {
-				// Close box [■]
-				if (evt.y === r.y && evt.x >= r.x + 2 && evt.x <= r.x + 4) {
-					if (this.zoomedWindow === "agent") {
-						this.panel.clear();
-						this.flash("Agent view cleared");
-					} else {
-						this.tree.reload();
-						this.flash("Files reloaded");
-					}
-					return;
-				}
-				// Zoom box [▲] (Restore)
-				if (evt.y === r.y && evt.x >= r.x + r.w - 5 && evt.x <= r.x + r.w - 3) {
-					this.zoomedWindow = null;
-					this.flash("Windows restored");
-					return;
-				}
+		// 7. Desktop windows via WindowManager (topmost hit only).
+		// Overlays above stay modal; menu/key bars handled above.
+		const hit = this.wm.hitTest(evt.x, evt.y);
+		if (!hit) return;
+		this.setFocus(hit as WindowFocus);
+		const r = this.wm.get(hit).rect;
 
-				// Scrollbar on right edge of desktop
-				const scrollX = r.x + r.w - 1;
-				const scrollY = r.y + 1;
-				const scrollH = r.h - 2;
-				if (evt.x === scrollX && evt.y >= scrollY && evt.y < scrollY + scrollH) {
-					if (evt.y === scrollY) {
-						if (this.zoomedWindow === "agent") this.panel.scrollUp(1);
-						else this.tree.handleKey("up");
-						return;
-					}
-					if (evt.y === scrollY + scrollH - 1) {
-						if (this.zoomedWindow === "agent") this.panel.scrollDown(1);
-						else this.tree.handleKey("down");
-						return;
-					}
-					const trackH = scrollH - 2;
-					const clickRow = evt.y - (scrollY + 1);
-					const thumbRow = this.zoomedWindow === "agent" ? this.panel.getThumbRow(trackH) : this.tree.getThumbRow(trackH, inner(r).h);
-					this.activeDrag = { kind: this.zoomedWindow, trackY: scrollY + 1, trackH };
-					if (clickRow < thumbRow) {
-						if (this.zoomedWindow === "agent") this.panel.pageUp(Math.max(1, inner(r).h - 2));
-						else this.tree.handleKey("pageup");
-					} else if (clickRow > thumbRow) {
-						if (this.zoomedWindow === "agent") this.panel.pageDown(Math.max(1, inner(r).h - 2));
-						else this.tree.handleKey("pagedown");
-					}
-					return;
-				}
-
-				// Text selection in zoomed agent window
-				if (this.zoomedWindow === "agent") {
-					const a = inner(r);
-					if (isInRect(evt.x, evt.y, a) && evt.x < r.x + r.w - 1) {
-						this.panel.startSelection(evt.y - a.y, evt.x - a.x);
-						this.activeSelection = { kind: "agent" };
-						this.focus = "agent";
-						this.markDirty();
-						return;
-					}
-				}
-
-				// Clicking a row in tree
-				if (this.zoomedWindow === "tree" && evt.y >= r.y + 1 && evt.y < r.y + r.h - 1) {
-					const visualRow = evt.y - (r.y + 1);
-					const res = this.tree.handleClick(visualRow);
-					if (res === "open-file") {
-						this.previewSelectedFile();
-					}
-				}
-				return;
-			}
+		// Chrome: close box hides (never clears transcript).
+		if (evt.y === r.y && evt.x >= r.x + 2 && evt.x <= r.x + 4) {
+			this.hideWindow(hit);
+			return;
+		}
+		// Chrome: zoom box toggles per-window zoom (including input).
+		if (evt.y === r.y && evt.x >= r.x + r.w - 5 && evt.x <= r.x + r.w - 3) {
+			this.wm.toggleZoom(hit);
+			this.focus = hit as WindowFocus;
+			this.flash(this.wm.zoomedId === hit ? `${this.windowTitle(hit)} maximized (click [\u25B2] to restore)` : "Windows restored");
+			return;
+		}
+		// Resize via bottom-right corner.
+		if (evt.y === r.y + r.h - 1 && evt.x >= r.x + r.w - 3 && evt.x < r.x + r.w) {
+			this.windowDrag = { id: hit, kind: "resize" };
+			return;
+		}
+		// Drag via title bar excluding close/zoom controls.
+		if (evt.y === r.y && evt.x >= r.x && evt.x < r.x + r.w) {
+			this.windowDrag = { id: hit, kind: "move", offsetX: evt.x - r.x, offsetY: evt.y - r.y };
+			return;
 		}
 
-		// 8. Project Tree Window (FILES.PAS in tiled mode)
-		if (isInRect(evt.x, evt.y, layout.projectPane)) {
-			this.focus = "tree";
-			const r = layout.projectPane;
-			// Top-left close box: reload tree
-			if (evt.y === r.y && evt.x >= r.x + 2 && evt.x <= r.x + 4) {
-				this.tree.reload();
-				this.flash("Files reloaded");
-				return;
-			}
-			// Top-right zoom box [▲]
-			if (evt.y === r.y && evt.x >= r.x + r.w - 5 && evt.x <= r.x + r.w - 3) {
-				this.zoomedWindow = "tree";
-				this.flash("FILES.PAS maximized (click [▲] to restore)");
-				return;
-			}
-
+		if (hit === "tree") {
 			// Scrollbar on right edge of tree
 			const scrollX = r.x + r.w - 1;
 			const scrollY = r.y + 1;
@@ -1176,23 +1145,7 @@ export class App {
 			return;
 		}
 
-		// 9. Agent Panel Window (AGENT.PAS in tiled mode)
-		if (isInRect(evt.x, evt.y, layout.agentPane)) {
-			this.focus = "agent";
-			const r = layout.agentPane;
-			// Top-left close box: clear agent log
-			if (evt.y === r.y && evt.x >= r.x + 2 && evt.x <= r.x + 4) {
-				this.panel.clear();
-				this.flash("Agent view cleared");
-				return;
-			}
-			// Top-right zoom box [▲]
-			if (evt.y === r.y && evt.x >= r.x + r.w - 5 && evt.x <= r.x + r.w - 3) {
-				this.zoomedWindow = "agent";
-				this.flash(`${this.getEffectiveSessionName()} maximized (click [▲] to restore)`);
-				return;
-			}
-
+		if (hit === "agent") {
 			// Scrollbar on right edge of agent pane
 			const scrollX = r.x + r.w - 1;
 			const scrollY = r.y + 1;
@@ -1229,17 +1182,8 @@ export class App {
 			return;
 		}
 
-		// 10. Message Input Window (MODEL / INPUT in tiled mode)
-		if (isInRect(evt.x, evt.y, layout.inputLine)) {
-			this.focus = "input";
-			const r = layout.inputLine;
-			// Top-right zoom box [▲] on input window zooms agent window
-			if (evt.y === r.y && evt.x >= r.x + r.w - 5 && evt.x <= r.x + r.w - 3) {
-				this.zoomedWindow = "agent";
-				this.flash(`${this.getEffectiveSessionName()} maximized (click [▲] to restore)`);
-				return;
-			}
-
+		// Message input window
+		{
 			// Scrollbar on right edge of input window (when multi-line)
 			const scrollX = r.x + r.w - 1;
 			const scrollY = r.y + 1;
@@ -1276,10 +1220,37 @@ export class App {
 		}
 	}
 
+	private setFocus(id: WindowFocus): void {
+		this.focus = id;
+		this.wm.focus(id as WindowId);
+	}
+
+	private syncFocusFromManager(): void {
+		const active = this.wm.activeId as WindowFocus;
+		if (active === "tree" || active === "agent" || active === "input") {
+			this.focus = active;
+		}
+	}
+
+	private windowTitle(id: WindowId): string {
+		if (id === "tree") return "FILES";
+		if (id === "agent") return this.getEffectiveSessionName();
+		return "MESSAGE";
+	}
+
+	private hideWindow(id: WindowId): void {
+		this.wm.hide(id);
+		const remaining = this.wm.windows;
+		if (remaining.length > 0) {
+			this.syncFocusFromManager();
+		}
+		this.flash(`${this.windowTitle(id)} hidden (Window menu to reopen)`);
+	}
+
 	private cycleFocus(): void {
-		if (this.focus === "input") this.focus = "agent";
-		else if (this.focus === "agent") this.focus = "tree";
-		else this.focus = "input";
+		if (this.wm.windows.length === 0) return;
+		const next = this.wm.next();
+		this.focus = next as WindowFocus;
 		this.flash(`Active window: ${this.focus.toUpperCase()}`);
 	}
 
@@ -1366,10 +1337,10 @@ export class App {
 				void this.runViaRpc("npm run build");
 				return;
 			case "files":
-				this.focus = "tree";
+				this.setFocus("tree");
 				return;
 			case "agent":
-				this.focus = this.focus === "input" ? "agent" : "input";
+				this.setFocus(this.focus === "input" ? "agent" : "input");
 				return;
 			case "run":
 				this.openPrompt("Run command:", "", (cmd) => {
@@ -1385,7 +1356,7 @@ export class App {
 			case "find":
 				this.openPrompt("Find file:", "", (v) => {
 					this.tree.setFilter(v);
-					this.focus = "tree";
+					this.setFocus("tree");
 					this.flash(v ? `Filter: ${v}` : "Filter cleared");
 				});
 				return;
@@ -1394,6 +1365,9 @@ export class App {
 				this.flash("Agent view cleared");
 				return;
 		}
+
+		// A fully hidden desktop must never accept edits or submit unseen input.
+		if (!this.wm.get(this.focus).visible) return;
 
 		if (this.focus === "tree") {
 			switch (action.kind) {
@@ -1413,11 +1387,11 @@ export class App {
 				}
 				case "char":
 					// Typing while on tree switches focus to input and inserts char
-					this.focus = "input";
+					this.setFocus("input");
 					this.input.insert(action.ch);
 					return;
 				case "esc":
-					this.focus = "input";
+					this.setFocus("input");
 					return;
 				default:
 					break;
@@ -1445,15 +1419,15 @@ export class App {
 					this.panel.scrollToBottom();
 					return;
 				case "enter":
-					this.focus = "input";
+					this.setFocus("input");
 					return;
 				case "char":
 					// Typing switches to input window
-					this.focus = "input";
+					this.setFocus("input");
 					this.input.insert(action.ch);
 					return;
 				case "esc":
-					this.focus = "input";
+					this.setFocus("input");
 					return;
 				default:
 					break;
@@ -1511,7 +1485,7 @@ export class App {
 				return;
 			case "esc":
 				if (this.isStreaming) this.abortAgent();
-				else this.focus = "tree";
+				else this.setFocus("tree");
 				return;
 		}
 	}
@@ -1998,19 +1972,22 @@ export class App {
 				this.toggleZoom();
 				break;
 			case "window.files":
-				this.focus = "tree";
+				this.setFocus("tree");
 				this.flash("Active window: FILES");
 				break;
 			case "window.agent":
-				this.focus = "agent";
+				this.setFocus("agent");
 				this.flash(`Active window: ${this.getEffectiveSessionName()}`);
 				break;
 			case "window.input":
-				this.focus = "input";
+				this.setFocus("input");
 				this.flash("Active window: INPUT");
 				break;
 			case "window.tile":
 				this.tileWindows();
+				break;
+			case "window.cascade":
+				this.cascadeWindows();
 				break;
 			case "help.show":
 				this.overlay = { kind: "help" };
@@ -2261,7 +2238,7 @@ export class App {
 
 			case "/tree":
 			case "/files": {
-				this.focus = "tree";
+				this.setFocus("tree");
 				this.flash("Active window: FILES");
 				this.markDirty();
 				return true;
@@ -2390,13 +2367,9 @@ export class App {
 			if (this.layout) this.overlay.viewer.toggleZoom(this.layout.cols, this.layout.rows);
 			return;
 		}
-		if (this.zoomedWindow) {
-			this.zoomedWindow = null;
-			this.flash("Windows restored");
-		} else {
-			this.zoomedWindow = this.focus === "tree" ? "tree" : "agent";
-			this.flash(`${this.zoomedWindow.toUpperCase()} maximized (click [▲] to restore)`);
-		}
+		this.wm.toggleZoom(this.focus as WindowId);
+		this.syncFocusFromManager();
+		this.flash(this.wm.zoomedId ? `${this.windowTitle(this.wm.zoomedId)} maximized (click [\u25B2] to restore)` : "Windows restored");
 		this.markDirty();
 	}
 
@@ -2875,8 +2848,16 @@ export class App {
 	}
 
 	private tileWindows(): void {
-		this.zoomedWindow = null;
+		this.wm.tile();
+		this.syncFocusFromManager();
 		this.flash("Tiled 3-pane layout restored");
+		this.markDirty();
+	}
+
+	private cascadeWindows(): void {
+		this.wm.cascade();
+		this.syncFocusFromManager();
+		this.flash("Windows cascaded (drag title to move, corner to resize)");
 		this.markDirty();
 	}
 

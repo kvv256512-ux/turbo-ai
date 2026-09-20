@@ -124,6 +124,7 @@ export const MAIN_MENUS: Menu[] = [
 			{ label: "Message input", mnemonic: "M", action: "window.input", hint: "Focus message prompt input window (MESSAGE)" },
 			{ separator: true },
 			{ label: "Tile windows", mnemonic: "T", action: "window.tile", hint: "Restore standard 3-pane tiled desktop layout" },
+			{ label: "Cascade windows", mnemonic: "C", action: "window.cascade", hint: "Arrange windows staggered and overlapping" },
 		],
 	},
 	{

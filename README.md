@@ -81,6 +81,22 @@
 
 ---
 
+## 🪟 Overlapping Desktop Windows
+
+Stage 1: three desktop windows only: **FILES** (tree), **AGENT** (agent log), **MESSAGE** (input). One Pi client. Window positions are not saved between runs; independent conversation windows are not included yet.
+
+- **Focus**: click a window to focus and raise it. `Tab` or `Window` → `Next pane` cycles windows. `Window` → `Project files` / `Agent output` / `Message input` focuses and reopens a hidden window. Typing while FILES or AGENT is focused moves focus to MESSAGE.
+- **Move**: drag a window by its title bar (top border), excluding the close `[■]` and zoom `[↑]` boxes.
+- **Resize**: drag the bottom-right corner of a window frame.
+- **Release**: releasing the mouse button ends a move/resize drag.
+- **Close `[■]`**: hides the window, never clears the transcript. Reopen via the `Window` menu focus commands.
+- **Zoom `[↑]` / restore `[↕]`**: toggles per-window zoom/restore, including MESSAGE. `Window` → `Zoom / Restore window` zooms the active window.
+- **Tile / Cascade**: `Window` → `Tile windows` restores the standard 3-pane layout; `Window` → `Cascade windows` staggers all windows overlapping.
+- **Mouse routing**: clicks, wheel scrolling, and text selection always go to the topmost window under the cursor only. Dialogs stay modal above desktop windows.
+- **Cursor**: the MESSAGE text cursor is hidden when another window covers it. Windows are clamped to the desktop; terminal resize fits visible windows.
+
+---
+
 ## 📦 Requirements
 
 - **Node.js** >= 20
